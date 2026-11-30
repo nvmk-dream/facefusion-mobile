@@ -248,6 +248,7 @@ fun PreviewPane(
      * over [onClick] for that tap; null keeps the old fall-through.
      */
     onPickMiss: (() -> Unit)? = null,
+    footer: (@Composable () -> Unit)? = null,
     trailing: @Composable RowScope.() -> Unit = {},
 ) {
     // ONE container around the caption row AND the image, rather than a caption floating
@@ -500,6 +501,7 @@ fun PreviewPane(
             }
             overlay?.invoke(this)
         }
+        footer?.invoke()
     }
 }
 

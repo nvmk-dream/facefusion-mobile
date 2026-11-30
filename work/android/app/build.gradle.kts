@@ -589,4 +589,6 @@ dependencies {
     implementation("androidx.camera:camera-core:1.3.4")
     implementation("androidx.camera:camera-camera2:1.3.4")
     implementation("androidx.camera:camera-lifecycle:1.3.4")
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.28.0")
+    implementation("androidx.documentfile:documentfile:1.0.1")
 }

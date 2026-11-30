@@ -1,5 +1,7 @@
 package com.facefusion.mobile
 
+
+import com.facefusion.mobile.R
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.ImageDecoder
@@ -19,6 +21,9 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.lifecycle.lifecycleScope
 import com.facefusion.mobile.ui.*
+import com.facefusion.mobile.onnx.*
+import com.facefusion.mobile.cloud.AiGirlsCloudRepository
+import com.facefusion.mobile.cloud.CloudUploadResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -442,6 +447,9 @@ class MainActivity : ComponentActivity() {
     }
     private var advancedOpen by mutableStateOf(false)
     private var modelsVersion by mutableStateOf(0)
+    private var onnxImporting by mutableStateOf(false)
+    private var onnxStatusMessage by mutableStateOf<String?>(null)
+    private var pendingOnnxSlot by mutableStateOf<OnnxSlot?>(null)
     private var deviceUi by mutableStateOf(DeviceUi())
 
     /** "" | "qnn" | "ncnn" -- the runtime pinned in Settings, mirrored for composition. */
@@ -525,6 +533,11 @@ class MainActivity : ComponentActivity() {
      * trim slider and the frame-rate control.
      */
     private var targetImage by mutableStateOf<Bitmap?>(null)
+    private var cloudPickerFor by mutableStateOf<CloudPickTarget?>(null)
+    private var savePopupOpen by mutableStateOf(false)
+    private var outputFullscreenOpen by mutableStateOf(false)
+    private var customSaveTreeUri by mutableStateOf<Uri?>(null)
+    private var customSaveFolderLabel by mutableStateOf<String?>(null)
 
     /** The target video's own frame rate, so the rate control can cap itself to it. */
     private var inputFps by mutableStateOf(30)
@@ -1088,6 +1101,74 @@ class MainActivity : ComponentActivity() {
         if (uri != null) setSourceFrom(uri)
     }
 
+    private val pickModelFile = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        val slot = pendingOnnxSlot
+        pendingOnnxSlot = null
+        if (uri != null) importModelFile(uri, slot)
+    }
+
+    private val pickModelFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) importModelFolder(uri)
+    }
+
+    private val pickCustomSaveFolder = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri != null) {
+            runCatching {
+                contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
+                )
+            }
+            customSaveTreeUri = uri
+            customSaveFolderLabel = AiGirlsCloudRepository.setSavedCustomFolder(this, uri)
+            toast("Folder selected: " + (customSaveFolderLabel ?: "Custom Folder"))
+        }
+    }
+
+    private fun importModelFile(uri: Uri, slot: OnnxSlot?) {
+        onnxImporting = true
+        onnxStatusMessage = "Importing model file..."
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                OnnxModelManager.importPickedFile(this@MainActivity, uri, slot)
+            }
+            onnxImporting = false
+            onnxStatusMessage = res.summaryText()
+            modelsVersion++
+            maybeAutoSelectOnnx(res)
+            refreshModelsMissing()
+            previewOptionsChanged(hard = true)
+            toast(res.summaryText())
+        }
+    }
+
+    private fun importModelFolder(treeUri: Uri) {
+        onnxImporting = true
+        onnxStatusMessage = "Scanning folder & importing models..."
+        lifecycleScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                OnnxModelManager.importFromFolderTree(this@MainActivity, treeUri)
+            }
+            onnxImporting = false
+            onnxStatusMessage = res.summaryText()
+            modelsVersion++
+            maybeAutoSelectOnnx(res)
+            refreshModelsMissing()
+            previewOptionsChanged(hard = true)
+            toast(res.summaryText())
+        }
+    }
+
+    private fun maybeAutoSelectOnnx(res: MobileImportResult) {
+        if (res.importedOnnx.isNotEmpty() &&
+            OnnxModelManager.hasSwapPipeline(this) &&
+            ModelPaths.missing(this, tier, "hyperswap").isNotEmpty() &&
+            !opts.isOnnx
+        ) {
+            applyOpts(opts.copy(swapper = SwapOptions.SWAPPER_ONNX))
+        }
+    }
+
     private val pickLiveSources = registerForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) addLiveSource(uri)
     }
@@ -1519,7 +1600,8 @@ class MainActivity : ComponentActivity() {
      * would keep saying no for the life of the process.
      */
     private val hasEnhancer: Boolean
-        get() = ModelPaths.present(modelDir(), tier, "gpen")
+        get() = ModelPaths.present(modelDir(), tier, "gpen") ||
+                (opts.isOnnx && OnnxModelManager.fileFor(this, OnnxSlot.ENHANCER) != null)
 
     /**
      * Whether the lip syncer's binary is on the device.
@@ -1547,6 +1629,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         BugReport.install(this)
         NativePipe.ensureLoaded()
+        AiGirlsCloudRepository.getSavedCustomFolder(this)?.let { customSaveTreeUri = it.first; customSaveFolderLabel = it.second }
         // BEFORE the first probe, and that ordering is the whole point: ModelPaths caches
         // the backend and the tier chain on first ask, so a runtime pinned in Settings and
         // applied any later would be ignored for the life of the process.
@@ -1843,16 +1926,9 @@ class MainActivity : ComponentActivity() {
                 AppScaffold(
                     screen,
                     {
-                        // Leaving the tab stops the feed. Without this the camera keeps
-                        // running behind the Swap screen, PipeGuard stays held so a swap
-                        // reports the NPU busy, and the pipeline Live configured is still
-                        // the loaded one.
                         if (screen == Screen.Live && it != Screen.Live) stopLive()
                         screen = it
                     },
-                    // Shown on BOTH lines now. It was dev-only for one reason -- the live
-                    // path had no content gate -- and that reason is gone: the camera is
-                    // sampled in LiveEngine and the source is checked where it is picked.
                     showLive = true,
                 ) { pad ->
                     Box(Modifier.padding(pad)) {
@@ -2035,6 +2111,8 @@ class MainActivity : ComponentActivity() {
                                 modelsMissing = modelsMissing,
                                 modelsMissingNote = refusedTierNote(),
                                 onDownload = { onDownloadTapped() },
+                                onnxAvailable = modelsVersion >= 0 && OnnxModelManager.hasSwapPipeline(this@MainActivity),
+                                onUploadOnnx = { screen = Screen.Settings },
                                 onShareLog = { shareBugReport() },
                                 // A still saves the pane; a video saves its file.
                                 onSave = {
@@ -2042,6 +2120,10 @@ class MainActivity : ComponentActivity() {
                                     else outputFile?.let { saveToGallery(it) }
                                 },
                                 onShare = { shareResult() },
+                                onPickSourceCloud = { cloudPickerFor = CloudPickTarget.SOURCE },
+                                onPickTargetCloud = { cloudPickerFor = CloudPickTarget.TARGET },
+                                onOpenDownloadPopup = { savePopupOpen = true },
+                                onOpenOutputFullscreen = { if (swappedFrame != null) outputFullscreenOpen = true },
                             )
 
                             Screen.Live -> LiveScreen(
@@ -2142,6 +2224,30 @@ class MainActivity : ComponentActivity() {
                                     downloadSource = v
                                     appendLog("models download from: $v")
                                 },
+                                onnxSlots = if (modelsVersion >= 0) OnnxModelManager.statuses(this@MainActivity) else emptyList(),
+                                onnxImporting = onnxImporting,
+                                onnxStatusMessage = onnxStatusMessage,
+                                onUploadModelFile = {
+                                    pendingOnnxSlot = null
+                                    pickModelFile.launch(arrayOf("*/*"))
+                                },
+                                onUploadModelFolder = {
+                                    pickModelFolder.launch(null)
+                                },
+                                onUploadOnnxSlot = { slot ->
+                                    pendingOnnxSlot = slot
+                                    pickModelFile.launch(arrayOf("*/*"))
+                                },
+                                onDeleteOnnxSlot = { slot ->
+                                    OnnxModelManager.deleteSlot(this@MainActivity, slot)
+                                    onnxStatusMessage = "Deleted ${slot.label}"
+                                    modelsVersion++
+                                    if (opts.isOnnx && !OnnxModelManager.hasSwapPipeline(this@MainActivity)) {
+                                        applyOpts(opts.copy(swapper = "hyperswap"))
+                                    }
+                                    refreshModelsMissing()
+                                    previewOptionsChanged(hard = true)
+                                },
                                 lowMemoryActive = ModelPaths.lowMemoryOn(this@MainActivity),
                                 onLowMemory =
                                     if (NativePipe.hasNcnnBackend()) ::onLowMemory
@@ -2213,6 +2319,52 @@ class MainActivity : ComponentActivity() {
                                     Text(stringResource(R.string.common_cancel))
                                 }
                             },
+                        )
+                    }
+
+                    cloudPickerFor?.let { kind ->
+                        AiGirlsCloudPickerDialog(
+                            targetType = kind,
+                            onPickedUri = { uri ->
+                                cloudPickerFor = null
+                                if (kind == CloudPickTarget.SOURCE) {
+                                    setSourceFrom(uri)
+                                } else {
+                                    loadTargetImage(uri)
+                                }
+                            },
+                            onDismiss = { cloudPickerFor = null },
+                        )
+                    }
+
+                    if (savePopupOpen) {
+                        val hasStillOut = (targetImage != null && !photoMakesVideo && swappedFrame != null) ||
+                            (outputFile == null && swappedFrame != null)
+                        SaveDestinationDialog(
+                            hasPhotoOutput = hasStillOut,
+                            hasVideoOutput = outputFile != null,
+                            previewBitmap = swappedFrame,
+                            customFolderLabel = customSaveFolderLabel,
+                            hasCustomFolder = customSaveTreeUri != null,
+                            onPickCustomFolder = { pickCustomSaveFolder.launch(customSaveTreeUri) },
+                            onSaveToCustomFolder = { saveOutputToCustomFolder() },
+                            onSaveToDefaultGallery = {
+                                if (targetImage != null && !photoMakesVideo) saveSwappedStill()
+                                else if (outputFile != null) saveToGallery(outputFile!!)
+                                else saveSwappedStill()
+                            },
+                            onUploadToCloud = { charId, styleId ->
+                                uploadCurrentOutputToCloud(charId, styleId)
+                            },
+                            onDismiss = { savePopupOpen = false },
+                        )
+                    }
+
+                    if (outputFullscreenOpen && swappedFrame != null) {
+                        OutputFullscreenDialog(
+                            bitmap = swappedFrame!!,
+                            onDownload = { savePopupOpen = true },
+                            onDismiss = { outputFullscreenOpen = false },
                         )
                     }
 
@@ -2324,6 +2476,7 @@ class MainActivity : ComponentActivity() {
         // release, and stop() is what makes it let go.
         player.stop()
         previews.release()
+        OnnxModelManager.releaseAllSessions()
     }
 
     private fun fmt(ms: Float): String {
@@ -2538,6 +2691,10 @@ class MainActivity : ComponentActivity() {
      */
     /** Recompute from disk. Cheap: a handful of canRead() calls. */
     private fun refreshModelsMissing() {
+        if (opts.isOnnx) {
+            modelsMissing = OnnxModelManager.missingLabels(this).isNotEmpty()
+            return
+        }
         // ModelPaths, not a fourth copy of the same list, and NOT deviceUi.tier -- see the
         // warning on ModelPaths.tier.
         val absent = ModelPaths.missing(this, tier, opts.swapper)
@@ -2567,6 +2724,10 @@ class MainActivity : ComponentActivity() {
      */
     private fun refusedTierNote(): String? {
         val ignored = modelsVersion
+        if (opts.isOnnx) {
+            val missing = OnnxModelManager.missingLabels(this)
+            return if (missing.isEmpty()) null else "Missing ONNX: ${missing.joinToString(", ")}"
+        }
         val d = ModelPaths.dir(this)
         val refused = ModelPaths.rejectedTiers(this)
             .firstOrNull { it != tier && ModelPaths.present(d, it, "yoloface") } ?: return null
@@ -2611,6 +2772,7 @@ class MainActivity : ComponentActivity() {
         val reloads = fixed.swapper != opts.swapper
         opts = fixed
         fixed.save(this)
+        refreshModelsMissing()
         // init() consumed the old options; the warm pipeline is now showing something the
         // user did not ask for. This REDRAWS -- clearing the pane and leaving it cleared
         // is how "Preparing preview..." became permanent, since nothing was left to ask
@@ -2711,14 +2873,15 @@ class MainActivity : ComponentActivity() {
         // Which swapper is required depends on the one selected: missing() checks
         // opts.swapper, so no swapper is inherently required -- the SELECTED one is
         // required and the others are alternatives.
+        val nativeSwapper = if (opts.isOnnx) "hyperswap" else opts.swapper
         val allSwappers = listOf("hyperswap", "hyperswap_1b", "hyperswap_1c")
-        val alts = allSwappers.filter { it != opts.swapper }
+        val alts = allSwappers.filter { it != nativeSwapper }
         val required = listOf(
             "yoloface" to getString(R.string.model_detector),
             "fan2d" to getString(R.string.model_landmarker),
             "arcface" to getString(R.string.model_recogniser),
-            opts.swapper to (getString(R.string.model_swapper) +
-                    ": " + swapperDisplay(opts.swapper)),
+            nativeSwapper to (getString(R.string.model_swapper) +
+                    ": " + swapperDisplay(nativeSwapper)),
         )
         // The content gate is required -- missing() blocks a run without it and
         // ffpipe::init will not come up -- but it is satisfied by EITHER build, so neither
@@ -3009,6 +3172,43 @@ class MainActivity : ComponentActivity() {
                     return@launch
                 }
 
+                if (opts.isOnnx) {
+                    val srcBmps = withContext(Dispatchers.IO) {
+                        sources.mapNotNull { decodeOriented(it.uri)?.asArgb8888() }
+                    }
+                    if (srcBmps.isEmpty()) {
+                        previewNote = getString(R.string.status_cannot_read_source)
+                        return@launch
+                    }
+                    val softFrame = frame.asArgb8888() ?: frame
+                    val res = withContext(Dispatchers.Default) {
+                        OnnxSwapEngine.swapStill(
+                            ctx = this@MainActivity,
+                            sourceBitmaps = srcBmps,
+                            activeSourceIndex = swapSourceIndex,
+                            targetBitmap = softFrame,
+                            opts = opts,
+                        )
+                    }
+                    when {
+                        res.error != null -> {
+                            previewNote = res.error
+                            swappedFrame = null
+                        }
+                        res.faces == 0 || res.bitmap == null -> {
+                            previewNote = getString(R.string.status_no_face)
+                            swappedFrame = null
+                        }
+                        else -> {
+                            swappedFrame = res.bitmap
+                            previewNote = null
+                            if (targetImage != null) { savedUri = null; savedPathLabel = null }
+                            appendLog("ONNX swap (${res.modelLabel}): ${res.faces} face(s) in ${res.elapsedMs} ms")
+                        }
+                    }
+                    return@launch
+                }
+
                 if (!previewWarm) {
                     val prepared = withContext(Dispatchers.IO) { prepareSources() }
                     if (prepared == null) {
@@ -3175,7 +3375,10 @@ class MainActivity : ComponentActivity() {
         resetSwapPersonState()
         dropLipReferenceFace()
         lipPickMode = false
-        if (contentResolver.getType(uri)?.startsWith("image/") == true) {
+        val isFileImg = uri.scheme == "file" && uri.path?.lowercase()?.let {
+            it.endsWith(".jpg") || it.endsWith(".jpeg") || it.endsWith(".png") || it.endsWith(".webp") || it.endsWith(".bmp")
+        } == true
+        if (contentResolver.getType(uri)?.startsWith("image/") == true || isFileImg) {
             loadTargetImage(uri)
             return
         }
@@ -4432,6 +4635,11 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun runSwap() {
+        if (opts.isOnnx) {
+            status = "Uploaded .onnx models run on Photo Swap. Switch Swapper to 1a/1b/1c for Video Swap."
+            toast(status)
+            return
+        }
         if (opts.swapsFace && sourceUri == null) return
         val tgt = targetFile ?: return
         // Defence in depth: the Swap button in SwapScreen is already disabled without one
@@ -5148,6 +5356,64 @@ class MainActivity : ComponentActivity() {
      * [refreshSwapped] before it was ever drawn, so saving what is displayed cannot save
      * anything the gate has not already passed.
      */
+    private fun saveOutputToCustomFolder() {
+        val treeUri = customSaveTreeUri ?: run {
+            toast("Select a mobile custom folder first")
+            return
+        }
+        val folderName = customSaveFolderLabel ?: "Custom Folder"
+        val isPhoto = targetImage != null && !photoMakesVideo
+        if (isPhoto || outputFile == null) {
+            val bmp = swappedFrame ?: return
+            lifecycleScope.launch {
+                val name = "facefusion_%d.png".format(System.currentTimeMillis())
+                val r = AiGirlsCloudRepository.saveBitmapToTreeFolder(this@MainActivity, treeUri, bmp, name)
+                r.onSuccess { uri ->
+                    savedUri = uri
+                    savedPathLabel = "$folderName/$name"
+                    status = getString(R.string.status_saved_pictures)
+                    toast(getString(R.string.toast_saved_to, savedPathLabel!!))
+                }.onFailure {
+                    status = getString(R.string.status_save_failed, it.message ?: "")
+                    toast(status)
+                }
+            }
+        } else {
+            val file = outputFile ?: return
+            lifecycleScope.launch {
+                val r = AiGirlsCloudRepository.saveFileToTreeFolder(
+                    this@MainActivity,
+                    treeUri,
+                    file,
+                    "video/mp4",
+                    file.name,
+                )
+                r.onSuccess { uri ->
+                    savedUri = uri
+                    savedPathLabel = "$folderName/${file.name}"
+                    status = getString(R.string.status_saved_movies)
+                    toast(getString(R.string.toast_saved_to, savedPathLabel!!))
+                }.onFailure {
+                    status = getString(R.string.status_save_failed, it.message ?: "")
+                    toast(status)
+                }
+            }
+        }
+    }
+
+    private suspend fun uploadCurrentOutputToCloud(charId: String, styleId: String): Result<CloudUploadResult> {
+        val bmp = swappedFrame ?: return Result.failure(IllegalStateException("No swapped photo output ready"))
+        val res = AiGirlsCloudRepository.uploadBitmapToCloud(this, bmp, charId, styleId)
+        res.onSuccess { uploaded ->
+            savedPathLabel = "Cloud: ${uploaded.folder}"
+            status = "Saved to Cloud (${uploaded.folder})"
+            toast("Saved to Cloud (${uploaded.folder})")
+        }.onFailure { err ->
+            status = "Cloud upload failed: ${err.message ?: ""}"
+        }
+        return res
+    }
+
     private fun saveSwappedStill() {
         val bmp = swappedFrame ?: return
         lifecycleScope.launch {
