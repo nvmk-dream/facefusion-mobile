@@ -524,6 +524,11 @@ class MainActivity : ComponentActivity() {
     private var previewWarm by mutableStateOf(false)
     private var previewBusy by mutableStateOf(false)
     private var previewNote by mutableStateOf<String?>(null)
+    private var modelBarState by mutableStateOf(ModelLoadStatus.Unloaded)
+    private var modelBarElapsedSec by mutableStateOf<Float?>(null)
+    private var modelBarLiveSecs by mutableStateOf(0)
+    private var modelBarError by mutableStateOf<String?>(null)
+    private var modelLoadStartedMs = 0L
     private var targetAspect by mutableStateOf(16f / 9f)
 
     /**
@@ -1913,6 +1918,24 @@ class MainActivity : ComponentActivity() {
                     faceBoxFrame = frame
                 }
 
+                LaunchedEffect(modelBarState) {
+                    if (modelBarState != ModelLoadStatus.Loading) {
+                        modelBarLiveSecs = 0
+                        return@LaunchedEffect
+                    }
+                    modelBarLiveSecs = 0
+                    while (modelBarState == ModelLoadStatus.Loading) {
+                        delay(500)
+                        if (modelBarState == ModelLoadStatus.Loading) {
+                            modelBarLiveSecs = ((System.currentTimeMillis() - modelLoadStartedMs) / 1000L).toInt()
+                        }
+                    }
+                }
+
+                LaunchedEffect(modelsMissing, opts.swapper, opts.faceEnhance, opts.lipSync, opts.faceEdit, opts.faceAnimate, screen, modelsVersion) {
+                    syncModelBarStatus()
+                }
+
                 LaunchedEffect(sourceUri, targetVersion, modelsMissing, opts.swapsFace) {
                     android.util.Log.d("ffpreview", "autowarm fired: src=" +
                         (sourceUri != null) + " tgt=" +
@@ -1928,6 +1951,7 @@ class MainActivity : ComponentActivity() {
                     {
                         if (screen == Screen.Live && it != Screen.Live) stopLive()
                         screen = it
+                        syncModelBarStatus()
                     },
                     showLive = true,
                 ) { pad ->
@@ -2108,6 +2132,16 @@ class MainActivity : ComponentActivity() {
                                     cancelRequested = true
                                     status = getString(R.string.status_cancelling)
                                 },
+                                modelBar = ModelLoadBarUi(
+                                    status = modelBarState,
+                                    modelName = currentSwapperLabel(),
+                                    runtimeLabel = currentRuntimeLabel(),
+                                    elapsedSec = modelBarElapsedSec,
+                                    liveLoadingSec = modelBarLiveSecs,
+                                    errorNote = modelBarError,
+                                ),
+                                onLoadModels = ::loadModelsManually,
+                                onUnloadModels = ::unloadModelsManually,
                                 modelsMissing = modelsMissing,
                                 modelsMissingNote = refusedTierNote(),
                                 onDownload = { onDownloadTapped() },
@@ -2528,6 +2562,8 @@ class MainActivity : ComponentActivity() {
         refreshHostedFiles()
         // Hard: the models behind the loaded pipeline are not merely stale, they are the
         // other runtime's file format.
+        modelBarElapsedSec = null
+        syncModelBarStatus()
         previewOptionsChanged(hard = true)
         appendLog("runtime: " + (if (value.isEmpty()) "automatic" else value))
     }
@@ -2547,6 +2583,8 @@ class MainActivity : ComponentActivity() {
         ncnnGpu = value
         deviceUi = DeviceUi()
         probeDevice()
+        modelBarElapsedSec = null
+        syncModelBarStatus()
         previewOptionsChanged(hard = true)
         appendLog("ncnn unit: $value")
     }
@@ -2557,6 +2595,8 @@ class MainActivity : ComponentActivity() {
         NativePipe.release()
         ModelPaths.setLowMemory(this, value)
         lowMemory = value
+        modelBarElapsedSec = null
+        syncModelBarStatus()
         previewOptionsChanged(hard = true)
         appendLog("low memory: $value (" +
                   (if (ModelPaths.lowMemoryOn(this)) "on" else "off") + ")")
@@ -2702,6 +2742,142 @@ class MainActivity : ComponentActivity() {
         if (now != modelsMissing)
             android.util.Log.i("ffmodels", "missing=" + now + " " + absent)
         modelsMissing = now
+        syncModelBarStatus()
+    }
+
+    private fun currentSwapperLabel(): String = if (opts.isOnnx) {
+        OnnxModelManager.activeSwapperFile(this)?.nameWithoutExtension ?: "ONNX Swapper"
+    } else {
+        swapperDisplay(opts.swapper)
+    }
+
+    private fun currentRuntimeLabel(): String {
+        if (opts.isOnnx) return "ONNX"
+        val b = ModelPaths.backend(this)
+        if (b == ModelPaths.NCNN_TIER) {
+            val unit = when (ncnnGpu) {
+                "cpu" -> "CPU"
+                "gpu" -> "GPU"
+                else -> if (deviceUi.gpu) "GPU" else "CPU"
+            }
+            return "NCNN · $unit"
+        }
+        return "NPU · $tier"
+    }
+
+    private fun syncModelBarStatus() {
+        if (modelBarState == ModelLoadStatus.Loading) return
+        val next = when {
+            modelsMissing -> ModelLoadStatus.Missing
+            opts.isOnnx -> {
+                if (OnnxModelManager.isPreloadedFor(this, opts.faceEnhance)) ModelLoadStatus.Loaded
+                else ModelLoadStatus.Unloaded
+            }
+            else -> {
+                if (previews.isModelsLoadedFor(opts) && PipeGuard.uninterrupted(lastPipeSeq)) {
+                    ModelLoadStatus.Loaded
+                } else {
+                    ModelLoadStatus.Unloaded
+                }
+            }
+        }
+        if (next != ModelLoadStatus.Error) modelBarError = null
+        if (next != ModelLoadStatus.Loaded) modelBarElapsedSec = null
+        modelBarState = next
+    }
+
+    private fun loadModelsManually() {
+        if (busy || previewBusy || modelBarState == ModelLoadStatus.Loading) return
+        if (modelsMissing) {
+            if (opts.isOnnx) screen = Screen.Settings else onDownloadTapped()
+            return
+        }
+        modelBarError = null
+        modelLoadStartedMs = System.currentTimeMillis()
+        modelBarState = ModelLoadStatus.Loading
+
+        lifecycleScope.launch {
+            if (opts.isOnnx) {
+                val res = withContext(Dispatchers.Default) {
+                    OnnxModelManager.preloadModels(this@MainActivity, opts.faceEnhance)
+                }
+                if (!res.ok) {
+                    modelBarError = res.error ?: "Failed to load ONNX models"
+                    modelBarState = ModelLoadStatus.Error
+                    status = modelBarError!!
+                    statusIsError = true
+                    appendLog("ONNX load failed: ${modelBarError}")
+                    return@launch
+                }
+                val secs = res.elapsedMs / 1000f
+                modelBarElapsedSec = secs
+                modelBarState = ModelLoadStatus.Loaded
+                val label = currentSwapperLabel()
+                val rt = currentRuntimeLabel()
+                val secStr = "%.1fs".format(secs)
+                status = getString(R.string.status_models_loaded_in, label, rt, secStr)
+                statusIsError = false
+                appendLog("Loaded $label ($rt) in $secStr")
+            } else {
+                if (!PipeGuard.acquire("preload", 4000)) {
+                    modelBarError = pipeBusyMessage()
+                    modelBarState = ModelLoadStatus.Error
+                    status = modelBarError!!
+                    statusIsError = true
+                    return@launch
+                }
+                try {
+                    if (!PipeGuard.uninterrupted(lastPipeSeq)) {
+                        previews.invalidate()
+                        previewWarm = false
+                    }
+                    lastPipeSeq = PipeGuard.sequence
+                    val lib = applicationInfo.nativeLibraryDir
+                    val effectiveDir = withContext(Dispatchers.IO) {
+                        ModelPaths.effectiveModelDir(this@MainActivity, opts)
+                    }
+                    val err = previews.warmModelsOnly(lib, effectiveDir.absolutePath, opts)
+                    noteTierRejection()
+                    if (err != null) {
+                        modelBarError = err
+                        modelBarState = ModelLoadStatus.Error
+                        status = err
+                        statusIsError = true
+                        appendLog(err)
+                        return@launch
+                    }
+                    val secs = (System.currentTimeMillis() - modelLoadStartedMs) / 1000f
+                    modelBarElapsedSec = secs
+                    modelBarState = ModelLoadStatus.Loaded
+                    val label = currentSwapperLabel()
+                    val rt = currentRuntimeLabel()
+                    val secStr = "%.1fs".format(secs)
+                    status = getString(R.string.status_models_loaded_in, label, rt, secStr)
+                    statusIsError = false
+                    appendLog("Loaded $label ($rt) in $secStr")
+                } finally {
+                    PipeGuard.release()
+                }
+            }
+
+            if ((sourceUri != null || !opts.swapsFace) &&
+                (targetFile != null || targetImage != null) && !busy) {
+                refreshSwapped(force = true)
+            }
+        }
+    }
+
+    private fun unloadModelsManually() {
+        if (busy || previewBusy || modelBarState == ModelLoadStatus.Loading) return
+        if (opts.isOnnx) {
+            OnnxModelManager.releaseAllSessions()
+        }
+        invalidatePreview()
+        modelBarElapsedSec = null
+        modelBarError = null
+        modelBarState = if (modelsMissing) ModelLoadStatus.Missing else ModelLoadStatus.Unloaded
+        status = getString(R.string.status_models_unloaded)
+        statusIsError = false
     }
 
     /**
@@ -2769,10 +2945,19 @@ class MainActivity : ComponentActivity() {
         // Only the SWAPPER selects a different model file. Everything else is a per-frame
         // value the loaded pipeline can simply be told about, so it must not send the
         // preview cold -- going cold is what made a slider cost a model reload.
-        val reloads = fixed.swapper != opts.swapper
+        val reloads = if (fixed.isOnnx) {
+            !opts.isOnnx || !OnnxModelManager.isPreloadedFor(this, fixed.faceEnhance)
+        } else {
+            opts.isOnnx || (previews.hasLoadedModels && previews.needsReloadFor(fixed))
+        }
         opts = fixed
         fixed.save(this)
         refreshModelsMissing()
+        if (reloads && !fixed.isOnnx) {
+            // Keep previewWarm aligned with whether we actually need to re-init
+            previewWarm = false
+        }
+        syncModelBarStatus()
         // init() consumed the old options; the warm pipeline is now showing something the
         // user did not ask for. This REDRAWS -- clearing the pane and leaving it cleared
         // is how "Preparing preview..." became permanent, since nothing was left to ask
@@ -2994,6 +3179,7 @@ class MainActivity : ComponentActivity() {
         previews.invalidate()
         previewWarm = false
         clearPreviewFrames()
+        syncModelBarStatus()
     }
 
     /**
@@ -3039,7 +3225,10 @@ class MainActivity : ComponentActivity() {
         // `hard` is for a model that went away underneath the loaded pipeline. Still not
         // while a swap is reading it: the redraw below re-checks the files and reports the
         // missing one, which is the useful half of tearing it down anyway.
-        if (hard && !previewBusy) previews.invalidate()
+        if (hard && !previewBusy) {
+            previews.invalidate()
+            syncModelBarStatus()
+        }
         // Cold only when the pipeline really has to be rebuilt. `reloads` is false for a
         // per-frame option, whose new value refreshSwapped pushes to the warm pipeline --
         // going cold there would re-decode the source and re-run the gate to change a float.
@@ -3180,6 +3369,12 @@ class MainActivity : ComponentActivity() {
                         previewNote = getString(R.string.status_cannot_read_source)
                         return@launch
                     }
+                    val needOnnxLoad = !OnnxModelManager.isPreloadedFor(this@MainActivity, opts.faceEnhance)
+                    if (needOnnxLoad) {
+                        modelLoadStartedMs = System.currentTimeMillis()
+                        modelBarError = null
+                        modelBarState = ModelLoadStatus.Loading
+                    }
                     val softFrame = frame.asArgb8888() ?: frame
                     val res = withContext(Dispatchers.Default) {
                         OnnxSwapEngine.swapStill(
@@ -3189,6 +3384,15 @@ class MainActivity : ComponentActivity() {
                             targetBitmap = softFrame,
                             opts = opts,
                         )
+                    }
+                    if (OnnxModelManager.isPreloadedFor(this@MainActivity, opts.faceEnhance)) {
+                        if (needOnnxLoad) {
+                            modelBarElapsedSec = (System.currentTimeMillis() - modelLoadStartedMs) / 1000f
+                        }
+                        modelBarState = ModelLoadStatus.Loaded
+                    } else if (res.error != null && needOnnxLoad) {
+                        modelBarError = res.error
+                        modelBarState = ModelLoadStatus.Error
                     }
                     when {
                         res.error != null -> {
@@ -3225,9 +3429,18 @@ class MainActivity : ComponentActivity() {
                         return@launch
                     }
 
+                    val needModelInit = !previews.isModelsLoadedFor(opts)
+                    if (needModelInit) {
+                        modelLoadStartedMs = System.currentTimeMillis()
+                        modelBarError = null
+                        modelBarState = ModelLoadStatus.Loading
+                    }
                     val lib = applicationInfo.nativeLibraryDir
+                    val effectiveDir = withContext(Dispatchers.IO) {
+                        ModelPaths.effectiveModelDir(this@MainActivity, opts)
+                    }
                     val err = previews.ensureReady(
-                        lib, models.absolutePath, opts,
+                        lib, effectiveDir.absolutePath, opts,
                         slots = prepared.slots,
                         activeSource = swapSourceIndex,
                         assignEnabled = swapAssignMode,
@@ -3240,16 +3453,20 @@ class MainActivity : ComponentActivity() {
                     // when the fallback then succeeded and there is no error to report.
                     noteTierRejection()
                     if (err != null) {
-                        // The LOG too, not just the pane. A bug report carries the log and
-                        // the status line; it does not carry the pane. So the one report
-                        // this project most needed to explain -- an 8 Elite Gen 5 whose
-                        // v81 tier loads and will not execute -- arrived with the failure
-                        // filling the screen and "-- run log --  (empty)" underneath it,
-                        // and the user had to photograph the pane to say what happened.
+                        if (needModelInit && !previews.hasLoadedModels) {
+                            modelBarError = err
+                            modelBarState = ModelLoadStatus.Error
+                        } else {
+                            syncModelBarStatus()
+                        }
                         appendLog(err)
                         previewNote = err
                         return@launch
                     }
+                    if (needModelInit) {
+                        modelBarElapsedSec = (System.currentTimeMillis() - modelLoadStartedMs) / 1000f
+                    }
+                    modelBarState = ModelLoadStatus.Loaded
                     previewWarm = true
                     // ⚠ AFTER the init, every time. Native assignments live on the
                     // pipeline and do not survive one being built, so a mode that is on
@@ -4646,9 +4863,7 @@ class MainActivity : ComponentActivity() {
         // when Lip Sync is on, but this is the actual place a no-op run would happen, so it
         // is checked again here rather than trusted from the UI alone.
         if (opts.lipSync && voiceFile == null) return
-        // The preview holds a loaded pipeline and `g_pipe` is a single global, so the run
-        // cannot start until it lets go.
-        invalidatePreview()
+        clearPreviewFrames()
         cancelRequested = false
         busy = true; progress = 0f; log = ""
         // Deletes the PREVIOUS run's file, not merely the reference to it.
@@ -4663,6 +4878,9 @@ class MainActivity : ComponentActivity() {
                 busy = false
                 return@launch
             }
+            val reusePipeline = previews.isModelsLoadedFor(opts) && PipeGuard.uninterrupted(lastPipeSeq)
+            lastPipeSeq = PipeGuard.sequence
+            var pipeHealthy = reusePipeline
             val result = withContext(Dispatchers.Default) {
                 runCatching {
                     val models = modelDir()
@@ -4679,12 +4897,32 @@ class MainActivity : ComponentActivity() {
                         error("cannot read ${missing.joinToString()} for tier $tier in " +
                               "${models.absolutePath} -- run work/device/install_app.ps1")
 
-                    status = getString(R.string.status_loading_models)
-                    val libDir = applicationInfo.nativeLibraryDir
-                    val ok = NativePipe.init(libDir, libDir, models.absolutePath, opts)
-                    noteTierRejection()
-                    if (!ok) error("init: ${NativePipe.lastError()}")
-                    NativePipe.setSwapEnabled(opts.swapsFace)
+                    if (reusePipeline) {
+                        NativePipe.setOptions(opts)
+                        NativePipe.setSwapEnabled(opts.swapsFace)
+                        NativePipe.clearFaceSourceAssignments()
+                        NativePipe.clearReferenceFace()
+                        appendLog("Reused loaded models (instant start)")
+                    } else {
+                        previews.invalidate()
+                        previewWarm = false
+                        modelLoadStartedMs = System.currentTimeMillis()
+                        modelBarError = null
+                        modelBarState = ModelLoadStatus.Loading
+                        status = getString(R.string.status_loading_models)
+                        val libDir = applicationInfo.nativeLibraryDir
+                        val effectiveDir = ModelPaths.effectiveModelDir(this@MainActivity, opts)
+                        val ok = NativePipe.init(libDir, libDir, effectiveDir.absolutePath, opts)
+                        noteTierRejection()
+                        if (!ok) {
+                            pipeHealthy = false
+                            error("init: ${NativePipe.lastError()}")
+                        }
+                        pipeHealthy = true
+                        modelBarElapsedSec = (System.currentTimeMillis() - modelLoadStartedMs) / 1000f
+                        modelBarState = ModelLoadStatus.Loaded
+                        NativePipe.setSwapEnabled(opts.swapsFace)
+                    }
                     if (!opts.swapsFace) appendLog("face_swapper off")
                     // WHICH UNIT, in the box the user can actually read, and only after
                     // init: the GPU agreement check runs on the first open that asks for the
@@ -4795,42 +5033,34 @@ class MainActivity : ComponentActivity() {
                     out
                 }
             }
+            if (pipeHealthy) {
+                previews.adoptExternalInit(opts)
+                previewWarm = true
+                modelBarState = ModelLoadStatus.Loaded
+                lastPipeSeq = PipeGuard.sequence
+            } else {
+                previews.invalidate()
+                previewWarm = false
+                NativePipe.release()
+                syncModelBarStatus()
+            }
+            PipeGuard.release()
+            busy = false
             result.onSuccess {
                 outputFile = it; progress = 1f
-                // The run kept whatever it had when Cancel was pressed, so say which it is.
                 outputPartial = cancelRequested
                 status = getString(R.string.status_done, it.length() / 1024)
-                // ⚠ RE-WARM THE PREVIEW. `runSwap` opens with invalidatePreview(), which
-                // clears previewWarm -- and `onTrimChanged` only redraws the swapped pane
-                // `if (previewWarm)`, on the reasoning that the first model load costs
-                // seconds and has to be asked for. True before the first run; false after
-                // one, where the models are demonstrably loaded and the user has already
-                // paid. The effect was a swapped pane frozen on its last frame while
-                // seeking moved the original beside it, which reads as the swap being
-                // wrong rather than the pane being stale.
-                //
-                // A forced refresh here rebuilds the engine once and puts previewWarm back,
-                // so every later seek takes the normal warm path.
                 refreshSwapped(force = true)
             }.onFailure {
-                // A refusal is already a finished sentence aimed at the user, and it is not
-                // a fault: prefixing it with "Failed:" and dumping a stack trace would
-                // present a working safety check as a crash.
                 if (it.message == "cancelled") {
-                    // Asked for, not gone wrong: no "Failed:", no stack trace.
                     status = getString(R.string.status_cancelled)
                 } else if (it is ContentGate.Refused) {
-                    // The gate's own finished sentence, already localized. NOT an
-                    // error: nothing malfunctioned, so this offers no bug report.
                     status = it.message ?: getString(R.string.gate_blocked_generic)
                 } else {
                     failStatus(getString(R.string.status_failed, it.message ?: ""))
                     appendLog(it.stackTraceToString().take(700))
                 }
             }
-            NativePipe.release()
-            PipeGuard.release()
-            busy = false
         }
     }
 
@@ -4849,7 +5079,7 @@ class MainActivity : ComponentActivity() {
         if (animate && driver == null) return
         if (opts.lipSync && voiceFile == null) return
         if (!animate && !opts.lipSync) return
-        invalidatePreview()
+        clearPreviewFrames()
         cancelRequested = false
         busy = true; progress = 0f; log = ""
         discardOutput()
@@ -4859,18 +5089,39 @@ class MainActivity : ComponentActivity() {
             if (!PipeGuard.acquire("swap", 5000)) {
                 status = pipeBusyMessage(); busy = false; return@launch
             }
+            val runOpts = opts.copy(swapEnabled = false)
+            val reusePipeline = previews.isModelsLoadedFor(runOpts) && PipeGuard.uninterrupted(lastPipeSeq)
+            lastPipeSeq = PipeGuard.sequence
+            var pipeHealthy = reusePipeline
             val result = withContext(Dispatchers.Default) {
                 runCatching {
                     val models = modelDir()
                     if (!ModelPaths.present(models, tier, ModelPaths.LIVEPORTRAIT) && animate)
                         error("the face animator's models are not installed")
-                    status = getString(R.string.status_loading_models)
-                    val libDir = applicationInfo.nativeLibraryDir
-                    val runOpts = opts.copy(swapEnabled = false)
-                    val ok = NativePipe.init(libDir, libDir, models.absolutePath, runOpts)
-                    noteTierRejection()
-                    if (!ok) error("init: ${NativePipe.lastError()}")
-                    NativePipe.setSwapEnabled(false)
+                    if (reusePipeline) {
+                        NativePipe.setOptions(runOpts)
+                        NativePipe.setSwapEnabled(false)
+                        appendLog("Reused loaded models (instant start)")
+                    } else {
+                        previews.invalidate()
+                        previewWarm = false
+                        modelLoadStartedMs = System.currentTimeMillis()
+                        modelBarError = null
+                        modelBarState = ModelLoadStatus.Loading
+                        status = getString(R.string.status_loading_models)
+                        val libDir = applicationInfo.nativeLibraryDir
+                        val effectiveDir = ModelPaths.effectiveModelDir(this@MainActivity, runOpts)
+                        val ok = NativePipe.init(libDir, libDir, effectiveDir.absolutePath, runOpts)
+                        noteTierRejection()
+                        if (!ok) {
+                            pipeHealthy = false
+                            error("init: ${NativePipe.lastError()}")
+                        }
+                        pipeHealthy = true
+                        modelBarElapsedSec = (System.currentTimeMillis() - modelLoadStartedMs) / 1000f
+                        modelBarState = ModelLoadStatus.Loaded
+                        NativePipe.setSwapEnabled(false)
+                    }
                     if (animate && !NativePipe.hasFaceEditor())
                         error("face animator: " + NativePipe.faceEditorError())
                     appendLog(if (animate) "face_animator" + (if (opts.lipSync) " + lip_syncer" else "")
@@ -4937,6 +5188,19 @@ class MainActivity : ComponentActivity() {
                     out
                 }
             }
+            if (pipeHealthy) {
+                previews.adoptExternalInit(runOpts)
+                previewWarm = true
+                modelBarState = ModelLoadStatus.Loaded
+                lastPipeSeq = PipeGuard.sequence
+            } else {
+                previews.invalidate()
+                previewWarm = false
+                NativePipe.release()
+                syncModelBarStatus()
+            }
+            PipeGuard.release()
+            busy = false
             result.onSuccess {
                 outputFile = it; progress = 1f
                 outputPartial = cancelRequested
@@ -4951,9 +5215,6 @@ class MainActivity : ComponentActivity() {
                     appendLog(it.stackTraceToString().take(700))
                 }
             }
-            NativePipe.release()
-            PipeGuard.release()
-            busy = false
         }
     }
 
@@ -4986,7 +5247,7 @@ class MainActivity : ComponentActivity() {
         if (opts.swapsFace && src == null) return
         val first = targetFile ?: return
         if (opts.lipSync && voiceFile == null) return
-        invalidatePreview()
+        clearPreviewFrames()
         cancelRequested = false
         busy = true; progress = 0f; log = ""
         discardOutput()
@@ -5019,13 +5280,9 @@ class MainActivity : ComponentActivity() {
                 BatchStatus.end(); BatchService.stop(this@MainActivity)
                 return@launch
             }
-            // ⚠ try/finally around EVERYTHING after the acquire, for the same reason
-            // DownloadService wraps its whole run. This coroutine lives in lifecycleScope,
-            // so the Activity going away CANCELS it mid-clip -- and without this the
-            // pipeline is never released and PipeGuard is never handed back, so the preview
-            // and the API are locked out for the life of the process. BatchStatus.running
-            // would also stay true for ever, leaving BatchService's notify thread spinning
-            // behind an ongoing notification that cannot be swiped away.
+            val reusePipeline = previews.isModelsLoadedFor(opts) && PipeGuard.uninterrupted(lastPipeSeq)
+            lastPipeSeq = PipeGuard.sequence
+            var pipeHealthy = reusePipeline
             try {
             val t0 = System.currentTimeMillis()
             val setup = withContext(Dispatchers.Default) {
@@ -5034,12 +5291,32 @@ class MainActivity : ComponentActivity() {
                     val missing = ModelPaths.missing(this@MainActivity, tier, opts.swapper)
                     if (missing.isNotEmpty())
                         error("cannot read " + missing.joinToString() + " for tier " + tier)
-                    status = getString(R.string.status_loading_models)
-                    val libDir = applicationInfo.nativeLibraryDir
-                    val ok = NativePipe.init(libDir, libDir, models.absolutePath, opts)
-                    noteTierRejection()
-                    if (!ok) error("init: " + NativePipe.lastError())
-                    NativePipe.setSwapEnabled(opts.swapsFace)
+                    if (reusePipeline) {
+                        NativePipe.setOptions(opts)
+                        NativePipe.setSwapEnabled(opts.swapsFace)
+                        NativePipe.clearFaceSourceAssignments()
+                        NativePipe.clearReferenceFace()
+                        appendLog("Reused loaded models (instant start)")
+                    } else {
+                        previews.invalidate()
+                        previewWarm = false
+                        modelLoadStartedMs = System.currentTimeMillis()
+                        modelBarError = null
+                        modelBarState = ModelLoadStatus.Loading
+                        status = getString(R.string.status_loading_models)
+                        val libDir = applicationInfo.nativeLibraryDir
+                        val effectiveDir = ModelPaths.effectiveModelDir(this@MainActivity, opts)
+                        val ok = NativePipe.init(libDir, libDir, effectiveDir.absolutePath, opts)
+                        noteTierRejection()
+                        if (!ok) {
+                            pipeHealthy = false
+                            error("init: " + NativePipe.lastError())
+                        }
+                        pipeHealthy = true
+                        modelBarElapsedSec = (System.currentTimeMillis() - modelLoadStartedMs) / 1000f
+                        modelBarState = ModelLoadStatus.Loaded
+                        NativePipe.setSwapEnabled(opts.swapsFace)
+                    }
 
                     // face_swapper off and no source: nothing to read or check here, and
                     // every clip in the queue is still checked on its own below.
@@ -5221,7 +5498,17 @@ class MainActivity : ComponentActivity() {
                 .format(done, refused, failed, (System.currentTimeMillis() - t0) / 1000.0))
             outputPartial = cancelRequested
             } finally {
-                NativePipe.release()
+                if (pipeHealthy) {
+                    previews.adoptExternalInit(opts)
+                    previewWarm = true
+                    modelBarState = ModelLoadStatus.Loaded
+                    lastPipeSeq = PipeGuard.sequence
+                } else {
+                    previews.invalidate()
+                    previewWarm = false
+                    NativePipe.release()
+                    syncModelBarStatus()
+                }
                 PipeGuard.release()
                 busy = false
                 // Ends the notify thread, which stops the service itself.

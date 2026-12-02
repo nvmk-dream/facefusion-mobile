@@ -46,6 +46,7 @@ object OnnxSwapEngine {
         val swapSession = OnnxModelManager.getOrCreateSession(swapFile)
             ?: return OnnxSwapResult(error = "Failed to load ${swapFile.name}")
         val enhSession = enhFile?.let { OnnxModelManager.getOrCreateSession(it) }
+        OnnxModelManager.markSignatureReady(ctx, opts.faceEnhance)
 
         val srcBitmap = sourceBitmaps.getOrNull(activeSourceIndex) ?: sourceBitmaps.firstOrNull()
             ?: return OnnxSwapResult(error = "No source face selected")

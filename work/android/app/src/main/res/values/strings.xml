@@ -638,4 +638,18 @@ Turning it off runs your own Swap settings instead. This is experimental: the en
     <string name="status_cannot_read_driver">Cannot read the driver: %1$s</string>
     <string name="status_running">Running…</string>
     <string name="gate_subject_driver_video">the driver video</string>
+    <string name="model_bar_loaded">Loaded · %1$s</string>
+    <string name="model_bar_loading">Loading %1$s… %2$ds</string>
+    <string name="model_bar_unloaded">%1$s (Not loaded)</string>
+    <string name="model_bar_missing">Models missing · %1$s</string>
+    <string name="model_bar_error">Load failed · %1$s</string>
+    <string name="model_bar_tap_load">Tap Load or pick faces to auto-load</string>
+    <string name="model_bar_tap_get">Tap Get to download or upload models</string>
+    <string name="model_bar_btn_load">Load</string>
+    <string name="model_bar_btn_unload">Unload</string>
+    <string name="model_bar_btn_loading">Loading</string>
+    <string name="model_bar_btn_get">Get</string>
+    <string name="model_bar_btn_retry">Retry</string>
+    <string name="status_models_loaded_in">Loaded %1$s (%2$s) in %3$s</string>
+    <string name="status_models_unloaded">Models unloaded from memory</string>
 </resources>

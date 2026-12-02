@@ -94,9 +94,18 @@ object OnnxModelManager {
     private const val EMAP_FLOATS = 512 * 512
     private const val EMAP_BYTES = EMAP_FLOATS * 4
 
+    data class PreloadResult(
+        val ok: Boolean,
+        val loadedLabels: List<String> = emptyList(),
+        val elapsedMs: Long = 0L,
+        val error: String? = null,
+    )
+
     val ortEnv: OrtEnvironment by lazy { OrtEnvironment.getEnvironment() }
     private val sessions = ConcurrentHashMap<String, OrtSession>()
     private val metaCache = ConcurrentHashMap<String, Pair<String, String>>()
+    @Volatile
+    private var preloadedSignature: String? = null
 
     fun onnxDir(ctx: Context): File = File(ModelPaths.dir(ctx), ONNX_DIR_NAME).apply { mkdirs() }
 
@@ -149,7 +158,72 @@ object OnnxModelManager {
         }
     }
 
+    private fun fileStamp(f: File?): String =
+        if (f == null || !f.exists()) "-" else "${f.absolutePath}:${f.length()}:${f.lastModified()}"
+
+    fun activeSignature(ctx: Context, includeEnhancer: Boolean): String? {
+        val rec = fileFor(ctx, OnnxSlot.RECOGNIZER) ?: return null
+        val swap = activeSwapperFile(ctx) ?: return null
+        val det = fileFor(ctx, OnnxSlot.DETECTOR)
+        val enh = if (includeEnhancer) fileFor(ctx, OnnxSlot.ENHANCER) else null
+        return listOf(fileStamp(det), fileStamp(rec), fileStamp(swap), fileStamp(enh)).joinToString("|")
+    }
+
+    fun isPreloadedFor(ctx: Context, includeEnhancer: Boolean): Boolean {
+        val sig = activeSignature(ctx, includeEnhancer) ?: return false
+        return sessions.isNotEmpty() && preloadedSignature == sig
+    }
+
+    fun markSignatureReady(ctx: Context, includeEnhancer: Boolean) {
+        if (sessions.isNotEmpty()) {
+            preloadedSignature = activeSignature(ctx, includeEnhancer)
+        }
+    }
+
+    fun preloadModels(ctx: Context, includeEnhancer: Boolean): PreloadResult {
+        val t0 = System.currentTimeMillis()
+        val recFile = fileFor(ctx, OnnxSlot.RECOGNIZER)
+            ?: return PreloadResult(ok = false, error = "Upload w600k_r50.onnx (Recognizer)")
+        val swapFile = activeSwapperFile(ctx)
+            ?: return PreloadResult(ok = false, error = "Upload inswapper_128.onnx or hyperswap_*.onnx")
+        val detFile = fileFor(ctx, OnnxSlot.DETECTOR)
+        val enhFile = if (includeEnhancer) fileFor(ctx, OnnxSlot.ENHANCER) else null
+
+        val loaded = mutableListOf<String>()
+        detFile?.let {
+            if (getOrCreateSession(it) != null) loaded += it.nameWithoutExtension
+        }
+        getOrCreateSession(recFile)
+            ?: return PreloadResult(ok = false, error = "Failed to load ${recFile.name}")
+        loaded += recFile.nameWithoutExtension
+
+        val swapSes = getOrCreateSession(swapFile)
+            ?: return PreloadResult(ok = false, error = "Failed to load ${swapFile.name}")
+        loaded += swapFile.nameWithoutExtension
+
+        val isInswapper = swapFile.name.lowercase().contains("inswapper")
+        if (isInswapper) {
+            extractEmap512(ctx, swapFile)
+        } else {
+            val ti = swapSes.inputInfo.values.firstOrNull { (it.info as? TensorInfo)?.shape?.size == 4 }?.info as? TensorInfo
+            if (ti?.shape?.getOrNull(2) == 128L) extractEmap512(ctx, swapFile)
+        }
+
+        if (enhFile != null) {
+            getOrCreateSession(enhFile)
+                ?: return PreloadResult(ok = false, error = "Failed to load ${enhFile.name}")
+            loaded += enhFile.nameWithoutExtension
+        }
+        preloadedSignature = activeSignature(ctx, includeEnhancer)
+        return PreloadResult(
+            ok = true,
+            loadedLabels = loaded,
+            elapsedMs = System.currentTimeMillis() - t0,
+        )
+    }
+
     fun deleteSlot(ctx: Context, slot: OnnxSlot) {
+        preloadedSignature = null
         val sd = slotDir(ctx, slot)
         sd.listFiles()?.forEach { f ->
             closeCachedSession(f)
@@ -167,7 +241,7 @@ object OnnxModelManager {
         sessions[key]?.let { return it }
         return runCatching {
             val opts = OrtSession.SessionOptions().apply {
-                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+                setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
                 setIntraOpNumThreads(Runtime.getRuntime().availableProcessors().coerceIn(2, 4))
             }
             val s = ortEnv.createSession(file.absolutePath, opts)
@@ -186,6 +260,7 @@ object OnnxModelManager {
 
     @Synchronized
     fun releaseAllSessions() {
+        preloadedSignature = null
         sessions.values.forEach { runCatching { it.close() } }
         sessions.clear()
     }
