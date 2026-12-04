@@ -12,6 +12,7 @@ import androidx.compose.material3.*
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -505,11 +506,12 @@ fun SettingsScreen(
                 ) {
                     Text(
                         text = if (coreMissingSlots.isEmpty()) {
-                            "Core ONNX Models Ready (Det + Rec + HyperSwap)"
+                            "Core ONNX Models Ready ✓"
                         } else {
                             "Auto Download Core ONNX (~${coreMissingMb} MB)"
                         },
                         maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
                     )
                 }
 
@@ -550,61 +552,83 @@ fun SettingsScreen(
                         Row(
                             Modifier
                                 .fillMaxWidth()
+                                .height(IntrinsicSize.Min)
                                 .background(tierColor.copy(alpha = 0.04f))
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically,
+                                .padding(horizontal = 12.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.Top,
                         ) {
                             Box(
                                 Modifier
                                     .width(4.dp)
-                                    .height(44.dp)
+                                    .fillMaxHeight()
                                     .clip(RoundedCornerShape(2.dp))
                                     .background(if (info.valid) readyBadgeColor else tierColor)
                             )
                             Spacer(Modifier.width(10.dp))
-                            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Column(
+                                Modifier.weight(1f),
+                                verticalArrangement = Arrangement.spacedBy(6.dp),
+                            ) {
+                                // Top Header Row: Title on left, non-wrapping badges on right
                                 Row(
+                                    Modifier.fillMaxWidth(),
                                     verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
                                 ) {
                                     Text(
-                                        info.slot.label,
+                                        text = info.slot.label,
                                         style = MaterialTheme.typography.bodyMedium,
                                         fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp),
                                     )
-                                    Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = tierColor.copy(alpha = 0.14f),
+                                    Row(
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
                                     ) {
-                                        Text(
-                                            text = if (isRequiredTier) "REQUIRED" else "ADDITIONAL",
-                                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                            fontSize = 9.sp,
-                                            fontWeight = FontWeight.Bold,
-                                            color = tierColor,
-                                        )
-                                    }
-                                    if (info.valid) {
                                         Surface(
                                             shape = RoundedCornerShape(6.dp),
-                                            color = readyBadgeColor.copy(alpha = 0.15f),
+                                            color = tierColor.copy(alpha = 0.14f),
                                         ) {
                                             Text(
-                                                text = "READY",
-                                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                                                fontSize = 9.sp,
+                                                text = if (isRequiredTier) "REQUIRED" else "ADDITIONAL",
+                                                modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                                fontSize = 10.sp,
                                                 fontWeight = FontWeight.Bold,
-                                                color = readyBadgeColor,
+                                                color = tierColor,
+                                                maxLines = 1,
+                                                softWrap = false,
                                             )
+                                        }
+                                        if (info.valid) {
+                                            Surface(
+                                                shape = RoundedCornerShape(6.dp),
+                                                color = readyBadgeColor.copy(alpha = 0.15f),
+                                            ) {
+                                                Text(
+                                                    text = "READY",
+                                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp),
+                                                    fontSize = 10.sp,
+                                                    fontWeight = FontWeight.Bold,
+                                                    color = readyBadgeColor,
+                                                    maxLines = 1,
+                                                    softWrap = false,
+                                                )
+                                            }
                                         }
                                     }
                                 }
+
+                                // Subtitle & tensor info across full width
                                 if (info.valid && info.actualFileName != null) {
                                     Text(
-                                        "${info.actualFileName}   ${mb(info.bytes)}",
+                                        "${info.actualFileName}  •  ${mb(info.bytes)}",
                                         style = MaterialTheme.typography.bodySmall,
                                         color = readyBadgeColor,
                                         fontWeight = FontWeight.Medium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
                                     )
                                     if (info.inputSummary.isNotBlank()) {
                                         Text(
@@ -613,6 +637,8 @@ fun SettingsScreen(
                                             fontSize = 11.sp,
                                             fontFamily = FontFamily.Monospace,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 2,
+                                            overflow = TextOverflow.Ellipsis,
                                         )
                                     }
                                 } else {
@@ -623,59 +649,86 @@ fun SettingsScreen(
                                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                                     )
                                 }
+
                                 if (fetchingThis) {
                                     LinearProgressIndicator(
                                         progress = { OnnxModelDownloader.progress },
-                                        modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
+                                        modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                                     )
                                 }
-                            }
-                            Column(
-                                horizontalAlignment = Alignment.End,
-                                verticalArrangement = Arrangement.spacedBy(2.dp),
-                            ) {
-                                if (info.valid) {
-                                    TextButton(
-                                        onClick = { onDeleteOnnxSlot(info.slot) },
-                                        enabled = !busyAny,
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                    ) {
-                                        Text(
-                                            stringResource(R.string.set_delete),
-                                            color = MaterialTheme.colorScheme.error,
-                                            fontSize = 12.sp,
-                                        )
-                                    }
-                                    TextButton(
-                                        onClick = { onUploadOnnxSlot(info.slot) },
-                                        enabled = !busyAny,
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                    ) {
-                                        Text("Replace", fontSize = 12.sp)
-                                    }
-                                } else {
-                                    TextButton(
-                                        onClick = { onDownloadOnnxSlot(info.slot) },
-                                        enabled = !busyAny,
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                    ) {
-                                        Text(
-                                            text = when {
-                                                fetchingThis -> "Downloading..."
-                                                queuedThis -> "Queued"
-                                                else -> "Download (${spec.sizeMb} MB)"
-                                            },
-                                            color = tierColor,
-                                            fontWeight = FontWeight.SemiBold,
-                                            fontSize = 12.sp,
-                                        )
-                                    }
-                                    TextButton(
-                                        onClick = { onUploadOnnxSlot(info.slot) },
-                                        enabled = !busyAny,
-                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
-                                    ) {
-                                        Text("Upload", fontSize = 12.sp)
+
+                                // Bottom Action Row: clean horizontal buttons that never squeeze header
+                                Row(
+                                    Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    if (info.valid) {
+                                        TextButton(
+                                            onClick = { onDeleteOnnxSlot(info.slot) },
+                                            enabled = !busyAny,
+                                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.set_delete),
+                                                color = MaterialTheme.colorScheme.error,
+                                                fontSize = 12.sp,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            onClick = { onUploadOnnxSlot(info.slot) },
+                                            enabled = !busyAny,
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            modifier = Modifier.heightIn(min = 34.dp),
+                                        ) {
+                                            Text(
+                                                text = "Replace",
+                                                fontSize = 12.sp,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                    } else {
+                                        OutlinedButton(
+                                            onClick = { onUploadOnnxSlot(info.slot) },
+                                            enabled = !busyAny,
+                                            shape = RoundedCornerShape(10.dp),
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                                            modifier = Modifier.heightIn(min = 34.dp),
+                                        ) {
+                                            Text(
+                                                text = "Upload",
+                                                fontSize = 12.sp,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
+                                        Button(
+                                            onClick = { onDownloadOnnxSlot(info.slot) },
+                                            enabled = !busyAny,
+                                            shape = RoundedCornerShape(10.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = tierColor,
+                                                contentColor = Color.White,
+                                            ),
+                                            contentPadding = PaddingValues(horizontal = 14.dp, vertical = 4.dp),
+                                            modifier = Modifier.heightIn(min = 34.dp),
+                                        ) {
+                                            Text(
+                                                text = when {
+                                                    fetchingThis -> "Downloading..."
+                                                    queuedThis -> "Queued"
+                                                    else -> "Download (${spec.sizeMb} MB)"
+                                                },
+                                                fontWeight = FontWeight.SemiBold,
+                                                fontSize = 12.sp,
+                                                maxLines = 1,
+                                                softWrap = false,
+                                            )
+                                        }
                                     }
                                 }
                             }
