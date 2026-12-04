@@ -358,6 +358,17 @@ fun SwapScreen(
     onPickTargetCloud: () -> Unit = {},
     onOpenDownloadPopup: () -> Unit = {},
     onOpenOutputFullscreen: () -> Unit = {},
+    pageMode: SwapPageMode = SwapPageMode.PHOTO_SINGLE,
+    onPageModeChange: (SwapPageMode) -> Unit = {},
+    targetThumb: Bitmap? = null,
+    detectingFaces: Boolean = false,
+    onTapMultiPerson: (Int) -> Unit = {},
+    onClearMultiPerson: (Int) -> Unit = {},
+    onRescanFaces: () -> Unit = {},
+    onScanVideoFrame: () -> Unit = {},
+    onOpenVideoCrop: () -> Unit = {},
+    onPickMultiTarget: () -> Unit = onPickTarget,
+    onMultiSwapClick: () -> Unit = onSwap,
     modifier: Modifier = Modifier,
 ) {
     val idle = !run.busy && !run.preparing
@@ -797,6 +808,57 @@ fun SwapScreen(
         // onto two lines. The image does not stretch -- PreviewPane draws it
         // ContentScale.Fit, so a wider box is more room for the caption and more letterbox
         // around the same picture, at the same aspect ratio.
+        SwapModeTabBar(
+            mode = pageMode,
+            enabled = idle && !preview.busy,
+            onSelect = onPageModeChange,
+        )
+
+        if (pageMode.isMulti) {
+            VidmageMultiFaceSection(
+                mode = pageMode,
+                idle = idle,
+                hasTarget = hasTarget,
+                isVideoTarget = !imageTarget,
+                paneHeight = paneHeight,
+                targetAspect = targetAspect,
+                targetThumb = targetThumb ?: preview.original,
+                preview = preview,
+                run = run,
+                zoom = zoom,
+                personThumbs = personThumbs,
+                personAssignments = personAssignments,
+                sourceThumbs = sourceThumbs,
+                selectedPerson = selectedPerson,
+                unassignedKeepOriginal = opts.unassignedKeepOriginal,
+                detectingFaces = detectingFaces,
+                modelsMissing = modelsMissing,
+                modelsMissingNote = modelsMissingNote,
+                opts = opts,
+                onOptsChange = onOptsChange,
+                onDownload = onDownload,
+                onUploadOnnx = onUploadOnnx,
+                onPickTarget = onPickMultiTarget,
+                onPickTargetCloud = onPickTargetCloud,
+                onCapturePhoto = onCapturePhoto,
+                onCaptureVideo = onCaptureVideo,
+                onClearTarget = onClearTarget,
+                onTapPersonCard = onTapMultiPerson,
+                onClearPersonAssignment = onClearMultiPerson,
+                onClearAllAssignments = onClearAssignments,
+                onRescanFaces = onRescanFaces,
+                onScanVideoFrame = onScanVideoFrame,
+                onOpenVideoCrop = onOpenVideoCrop,
+                onSwapClick = onMultiSwapClick,
+                onCancelRun = onCancel,
+                durationMs = durationMs,
+                trimStartMs = trimStartMs,
+                trimEndMs = trimEndMs,
+                inputFps = inputFps,
+                onTrimChange = onTrimChange,
+                onSavePreviewFrame = onSavePreviewFrame,
+            )
+        } else {
         val sourceBox = 104.dp
         // Only while face_swapper runs: a source is what the swapper swaps IN, and with it
         // off nothing reads one. Assign per person goes with it, being a choice of source.
@@ -919,6 +981,25 @@ fun SwapScreen(
                        enabled = idle)
             }
             if (assignMode) {
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Text(
+                        if (opts.unassignedKeepOriginal) "Unassigned faces stay Original"
+                        else "Unassigned faces use Source 1",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TextButton(
+                        onClick = { onOptsChange(opts.copy(unassignedKeepOriginal = !opts.unassignedKeepOriginal)) },
+                        enabled = idle,
+                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                    ) {
+                        Text(if (opts.unassignedKeepOriginal) "Keep Original: ON" else "Keep Original: OFF", fontSize = 11.sp)
+                    }
+                }
                 Text(stringResource(if (personThumbs.isEmpty())
                                         R.string.swap_assign_no_people
                                     else R.string.swap_assign_hint),
@@ -1208,6 +1289,13 @@ fun SwapScreen(
             Column {
                 Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                     Caption(stringResource(R.string.swap_clip), Modifier.weight(1f))
+                    TextButton(
+                        onClick = onOpenVideoCrop,
+                        enabled = idle,
+                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                    ) {
+                        Text("Crop Minutes", fontSize = 11.sp, fontWeight = FontWeight.Bold)
+                    }
                     Text(
                         "${fmt(trimStartMs)} – ${fmt(trimEndMs)}",
                         style = MaterialTheme.typography.bodySmall,
@@ -1433,6 +1521,8 @@ fun SwapScreen(
         // list at one item to make deleting from a two-clip queue look like a button that
         // wiped everything. A queue is only ever non-empty because the user built one, so a
         // one-row card is not furniture: it is the last clip they queued, still there.
+        }
+
         if (batch.isNotEmpty()) {
             Card(Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(vertical = 4.dp)) {
@@ -1821,7 +1911,7 @@ fun SwapScreen(
 
         // The pinned copy. Same handler, same enablement, same words -- a second button
         // that could disagree with the first would be worse than no second button.
-        if ((!imageTarget || photoMakesVideo) && !actionOnScreen) Surface(
+        if (!pageMode.isMulti && (!imageTarget || photoMakesVideo) && !actionOnScreen) Surface(
             Modifier.align(Alignment.BottomCenter).fillMaxWidth(),
             tonalElevation = 3.dp,
             shadowElevation = 8.dp,

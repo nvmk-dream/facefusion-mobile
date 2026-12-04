@@ -123,6 +123,12 @@ class MainActivity : ComponentActivity() {
      * preview and do nothing at all in the output -- the worst shape a bug can take.
      */
     private var swapPersonIdentity by mutableStateOf<Map<Int, FloatArray>>(emptyMap())
+    private var swapPageMode by mutableStateOf(SwapPageMode.PHOTO_SINGLE)
+    private var multiFaceDetecting by mutableStateOf(false)
+    private var multiPickerPersonIndex by mutableStateOf<Int?>(null)
+    private var pendingAssignToPerson by mutableStateOf<Int?>(null)
+    private var videoCropDialogOpen by mutableStateOf(false)
+    private var videoCropPreviewFrame by mutableStateOf<Bitmap?>(null)
     private var liveLargestOnly by mutableStateOf(false)
     private var targetFile by mutableStateOf<File?>(null)
     private var targetName by mutableStateOf<String?>(null)
@@ -637,11 +643,17 @@ class MainActivity : ComponentActivity() {
      */
     private fun setSourceFrom(uri: Uri) {
         val at = addToSources(uri) ?: return
+        val targetPerson = pendingAssignToPerson
+        pendingAssignToPerson = null
         swapSourceIndex = at
         liveSourceIndex = at
         swapBrushKeepOriginal = false
-        // A different face means the loaded pipeline is holding the wrong embedding.
-        previewOptionsChanged()
+        if (targetPerson != null && swapPageMode.isMulti) {
+            assignMultiPerson(targetPerson, at)
+        } else {
+            // A different face means the loaded pipeline is holding the wrong embedding.
+            previewOptionsChanged()
+        }
     }
 
     /**
@@ -1065,16 +1077,139 @@ class MainActivity : ComponentActivity() {
      * Called after each init -- the preview's, the run's, the player's -- because native
      * assignments do not survive one. Returns how many landed.
      */
+    private fun ensureNativePersonIdentity(person: Int): FloatArray? {
+        swapPersonIdentity[person]?.let { if (it.size == 512) return it }
+        val frame = swapPersonSnapshot ?: return null
+        val box = swapPersonBoxes?.asList()?.chunked(5)?.getOrNull(person) ?: return null
+        val soft = frame.asArgb8888() ?: return null
+        val px = IntArray(soft.width * soft.height)
+        soft.getPixels(px, 0, soft.width, 0, 0, soft.width, soft.height)
+        val cx = (box[0] + box[2]) / 2f
+        val cy = (box[1] + box[3]) / 2f
+        val bgr = NativePipe.argbToBgr(px, soft.width, soft.height)
+        val id = NativePipe.assignFaceAt(bgr, soft.width, soft.height, cx, cy, 0, true)
+        if (id.size == 512) {
+            swapPersonIdentity = swapPersonIdentity + (person to id)
+            return id
+        }
+        return null
+    }
+
     private fun restoreSwapAssignments(): Int {
         if (!swapAssignMode) return 0
+        NativePipe.clearFaceSourceAssignments()
         var n = 0
-        for ((person, slot) in swapPersonAssignments) {
-            val identity = swapPersonIdentity[person] ?: continue
-            val keep = slot == KEEP_ORIGINAL
-            if (NativePipe.restoreFaceAssignment(identity, if (keep) 0 else slot, keep)) n++
-            else appendLog("could not restore the choice for person ${person + 1}")
+        val count = maxOf(swapPersonThumbs.size, (swapPersonIdentity.keys.maxOrNull() ?: -1) + 1)
+        for (person in 0 until count) {
+            val identity = ensureNativePersonIdentity(person) ?: continue
+            val slot = swapPersonAssignments[person]
+            val assigned = slot != null && slot != KEEP_ORIGINAL && slot in sources.indices
+            if (assigned) {
+                if (NativePipe.restoreFaceAssignment(identity, slot!!, false)) n++
+                else appendLog("could not restore choice for person ${person + 1}")
+            } else if (opts.unassignedKeepOriginal) {
+                NativePipe.restoreFaceAssignment(identity, 0, true)
+            }
         }
         return n
+    }
+
+    private fun buildOnnxAssignments(): List<OnnxAssignSpec> {
+        val out = mutableListOf<OnnxAssignSpec>()
+        val count = maxOf(swapPersonThumbs.size, (swapPersonIdentity.keys.maxOrNull() ?: -1) + 1)
+        for (person in 0 until count) {
+            val emb = swapPersonIdentity[person] ?: continue
+            if (emb.size != 512) continue
+            val slot = swapPersonAssignments[person]
+            val sourceIdx = if (slot != null && slot in sources.indices) slot else KEEP_ORIGINAL
+            out += OnnxAssignSpec(targetEmbedding = emb, sourceIndex = sourceIdx)
+        }
+        return out
+    }
+
+    private fun onPageModeSelected(next: SwapPageMode) {
+        if (swapPageMode == next) return
+        swapPageMode = next
+        val wantMulti = next.isMulti
+        if (swapAssignMode != wantMulti) {
+            swapAssignMode = wantMulti
+            swapBrushKeepOriginal = false
+            NativePipe.setFaceAssignEnabled(wantMulti)
+            if (wantMulti) {
+                NativePipe.clearReferenceFace()
+                showFaceBoxes = true
+                faceDetectNonce++
+            } else {
+                resetSwapPersonState()
+                previewOptionsChanged(reloads = false)
+            }
+        }
+    }
+
+    private fun assignMultiPerson(person: Int, sourceSlot: Int?) {
+        if (person !in swapPersonThumbs.indices) return
+        swapSelectedPerson = person
+        if (sourceSlot == null || sourceSlot == KEEP_ORIGINAL) {
+            swapPersonAssignments = swapPersonAssignments - person
+            status = getString(R.string.swap_assign_kept, person + 1)
+        } else if (sourceSlot in sources.indices) {
+            swapPersonAssignments = swapPersonAssignments + (person to sourceSlot)
+            swapSourceIndex = sourceSlot
+            status = getString(R.string.swap_assign_set, person + 1, sourceSlot + 1)
+        }
+        if (!opts.isOnnx && previewWarm) {
+            lifecycleScope.launch {
+                withContext(Dispatchers.Default) { restoreSwapAssignments() }
+                if (swappedFrame != null) refreshSwapped(force = false)
+            }
+        } else if (swappedFrame != null) {
+            refreshSwapped(force = false)
+        }
+    }
+
+    private fun scanVideoFrameForNewPeople() {
+        val frame = originalFrame ?: return
+        if (multiFaceDetecting) return
+        multiFaceDetecting = true
+        lifecycleScope.launch {
+            try {
+                val detected = withContext(Dispatchers.Default) {
+                    val soft = frame.asArgb8888() ?: frame
+                    OnnxSwapEngine.detectTargets(
+                        this@MainActivity, soft, opts.detectorScore, extractEmbeddings = true
+                    )
+                }
+                if (detected.isEmpty()) {
+                    status = "No faces found on current frame"
+                    return@launch
+                }
+                var added = 0
+                val thumbs = swapPersonThumbs.toMutableList()
+                val ids = swapPersonIdentity.toMutableMap()
+                for (det in detected) {
+                    val emb = det.normEmbedding
+                    val isDup = if (emb != null) {
+                        ids.values.any { existing ->
+                            OnnxSwapEngine.faceDistance(existing, emb) < minOf(0.45f, opts.referenceDistance)
+                        }
+                    } else false
+                    if (!isDup) {
+                        val boxList = listOf(det.box.left, det.box.top, det.box.right, det.box.bottom, det.score)
+                        val thumb = cropPersonThumb(frame, boxList) ?: continue
+                        val idx = thumbs.size
+                        thumbs += thumb
+                        if (emb != null) ids[idx] = emb
+                        added++
+                    }
+                }
+                swapPersonThumbs = thumbs
+                swapPersonIdentity = ids
+                status = if (added > 0) "Added $added new person(s) (total ${thumbs.size})"
+                else "All faces on this frame are already in the list"
+            } finally {
+                multiFaceDetecting = false
+            }
+        }
     }
 
     /**
@@ -1862,56 +1997,83 @@ class MainActivity : ComponentActivity() {
                 // switch's initial value, because the detector has to have run first -- and
                 // it is exactly the question the user has when a second face is on screen.
                 // One yoloface pass, ~2 ms, and no identity work at all.
-                LaunchedEffect(originalFrame, showFaceBoxes, swapAssignMode, previewWarm,
-                               busy, targetVersion, faceDetectNonce) {
+                LaunchedEffect(originalFrame, showFaceBoxes, swapAssignMode, swapPageMode, previewWarm,
+                               busy, targetVersion, faceDetectNonce, opts.swapper) {
                     val frame = originalFrame
-                    // The boxes belong to ONE frame. The moment the frame changes they are
-                    // wrong, and being wrong on screen is worse than being absent -- so they
-                    // go immediately, before anything below decides whether to recompute.
                     if (faceBoxFrame !== frame) {
                         faceBoxes = null
                         faceBoxFrame = null
                     }
                     val decide = autoBoxTarget != targetVersion
-                    if (frame == null || !previewWarm || busy ||
-                        (!showFaceBoxes && !decide)) {
-                        if (!showFaceBoxes && !decide) faceBoxes = null
+                    val needMultiScan = swapPageMode.isMulti || swapAssignMode
+                    val canUseNative = !opts.isOnnx && previewWarm
+                    if (frame == null || busy ||
+                        (!showFaceBoxes && !decide && !needMultiScan)) {
+                        if (!showFaceBoxes && !decide && !needMultiScan) faceBoxes = null
                         return@LaunchedEffect
                     }
-                    val found = withContext(Dispatchers.Default) {
+                    if (!canUseNative && !opts.isOnnx && !needMultiScan) {
+                        return@LaunchedEffect
+                    }
+
+                    multiFaceDetecting = needMultiScan && swapPersonSnapshotTarget != targetVersion
+                    val scanRes = withContext(Dispatchers.Default) {
                         runCatching {
-                            val soft = frame.asArgb8888()
-                                ?: return@runCatching null
-                            val px = IntArray(soft.width * soft.height)
-                            soft.getPixels(px, 0, soft.width, 0, 0, soft.width, soft.height)
-                            NativePipe.detectFaces(
-                                NativePipe.argbToBgr(px, soft.width, soft.height),
-                                soft.width, soft.height)
+                            val soft = frame.asArgb8888() ?: return@runCatching null
+                            if (canUseNative && !opts.isOnnx) {
+                                val px = IntArray(soft.width * soft.height)
+                                soft.getPixels(px, 0, soft.width, 0, 0, soft.width, soft.height)
+                                val raw = NativePipe.detectFaces(
+                                    NativePipe.argbToBgr(px, soft.width, soft.height),
+                                    soft.width, soft.height
+                                )
+                                val sortedChunks = raw?.asList()?.chunked(5)?.filter { it.size >= 5 }
+                                    ?.sortedBy { it[0] } ?: emptyList()
+                                val flat = FloatArray(sortedChunks.size * 5)
+                                sortedChunks.forEachIndexed { idx, b ->
+                                    for (k in 0 until 5) flat[idx * 5 + k] = b[k]
+                                }
+                                Pair(flat.takeIf { it.isNotEmpty() }, emptyMap<Int, FloatArray>())
+                            } else {
+                                val targets = OnnxSwapEngine.detectTargets(
+                                    this@MainActivity, soft, opts.detectorScore,
+                                    extractEmbeddings = needMultiScan && swapPersonSnapshotTarget != targetVersion
+                                )
+                                val flat = FloatArray(targets.size * 5)
+                                val embs = mutableMapOf<Int, FloatArray>()
+                                targets.forEachIndexed { idx, t ->
+                                    flat[idx * 5] = t.box.left
+                                    flat[idx * 5 + 1] = t.box.top
+                                    flat[idx * 5 + 2] = t.box.right
+                                    flat[idx * 5 + 3] = t.box.bottom
+                                    flat[idx * 5 + 4] = t.score
+                                    t.normEmbedding?.let { embs[idx] = it }
+                                }
+                                Pair(flat.takeIf { it.isNotEmpty() }, embs)
+                            }
                         }.getOrNull()
                     }
+                    multiFaceDetecting = false
+                    val found = scanRes?.first
+                    val foundEmbs = scanRes?.second ?: emptyMap()
+
                     if (decide) {
-                        // Once per target, whatever the answer: a user who turns the
-                        // overlay back off must not have it turned on again by the next
-                        // preview frame of the same clip.
                         autoBoxTarget = targetVersion
                         if ((found?.size ?: 0) >= 10) {
                             showFaceBoxes = true
-                            status = getString(R.string.status_faces_found,
-                                               (found?.size ?: 0) / 5)
+                            status = getString(R.string.status_faces_found, (found?.size ?: 0) / 5)
                         }
                     }
-                    faceBoxes = if (showFaceBoxes) found else null
-                    // Assign per person uses a PHOTO snapshot, not the moving preview.
-                    // The detector may still refresh faceBoxes for the optional overlay,
-                    // but the row and its assignment coordinates are created only once per
-                    // target. This removes thumbnail churn and prevents detector score
-                    // order from silently changing what Person 1/2 means.
-                    if (swapAssignMode && showFaceBoxes && found != null &&
+                    faceBoxes = if (showFaceBoxes || swapPageMode.isMulti) found else null
+                    if ((swapAssignMode || swapPageMode.isMulti) && found != null &&
                         swapPersonSnapshotTarget != targetVersion) {
                         swapPersonSnapshot = frame
                         swapPersonBoxes = found.copyOf()
                         swapPersonThumbs = found.asList().chunked(5).mapNotNull { b ->
                             if (b.size < 4) null else cropPersonThumb(frame, b)
+                        }
+                        if (foundEmbs.isNotEmpty()) {
+                            swapPersonIdentity = foundEmbs
                         }
                         swapPersonSnapshotTarget = targetVersion
                     }
@@ -2040,7 +2202,11 @@ class MainActivity : ComponentActivity() {
                                 savedPath = savedPathLabel,
                                 onPickSource = { pickSource.launch("image/*") },
                                 onPickTarget = {
-                                    pickTarget.launch(arrayOf("video/*", "image/*"))
+                                    val mimes = when (swapPageMode) {
+                                        SwapPageMode.PHOTO_SINGLE, SwapPageMode.PHOTO_MULTI -> arrayOf("image/*")
+                                        SwapPageMode.VIDEO_SINGLE, SwapPageMode.VIDEO_MULTI -> arrayOf("video/*")
+                                    }
+                                    pickTarget.launch(mimes)
                                 },
                                 onClearSource = {
                                     confirm(R.string.faces_remove_title,
@@ -2158,6 +2324,35 @@ class MainActivity : ComponentActivity() {
                                 onPickTargetCloud = { cloudPickerFor = CloudPickTarget.TARGET },
                                 onOpenDownloadPopup = { savePopupOpen = true },
                                 onOpenOutputFullscreen = { if (swappedFrame != null) outputFullscreenOpen = true },
+                                pageMode = swapPageMode,
+                                onPageModeChange = ::onPageModeSelected,
+                                targetThumb = originalFrame,
+                                detectingFaces = multiFaceDetecting,
+                                onTapMultiPerson = { pIdx ->
+                                    swapSelectedPerson = pIdx
+                                    refreshSavedFaces()
+                                    multiPickerPersonIndex = pIdx
+                                },
+                                onClearMultiPerson = { pIdx -> assignMultiPerson(pIdx, null) },
+                                onRescanFaces = {
+                                    resetSwapPersonState()
+                                    faceDetectNonce++
+                                },
+                                onScanVideoFrame = ::scanVideoFrameForNewPeople,
+                                onOpenVideoCrop = {
+                                    if (targetFile != null && durationMs > 0) {
+                                        videoCropPreviewFrame = originalFrame
+                                        videoCropDialogOpen = true
+                                    }
+                                },
+                                onPickMultiTarget = {
+                                    val mimes = if (swapPageMode.isVideo) arrayOf("video/*") else arrayOf("image/*")
+                                    pickTarget.launch(mimes)
+                                },
+                                onMultiSwapClick = {
+                                    if (swapPageMode == SwapPageMode.VIDEO_MULTI) runSwap()
+                                    else refreshSwapped(force = true)
+                                },
                             )
 
                             Screen.Live -> LiveScreen(
@@ -2368,6 +2563,69 @@ class MainActivity : ComponentActivity() {
                                 }
                             },
                             onDismiss = { cloudPickerFor = null },
+                        )
+                    }
+
+                    multiPickerPersonIndex?.let { pIdx ->
+                        MultiFaceSourcePickerDialog(
+                            personIndex = pIdx,
+                            personThumb = swapPersonThumbs.getOrNull(pIdx),
+                            sourceThumbs = sources.map { it.thumb },
+                            savedFaces = savedFaces,
+                            assignedSlot = swapPersonAssignments[pIdx]?.takeIf { it in sources.indices },
+                            onSelectExistingSource = { slotIdx ->
+                                multiPickerPersonIndex = null
+                                assignMultiPerson(pIdx, slotIdx)
+                            },
+                            onUseSavedFace = { uri ->
+                                multiPickerPersonIndex = null
+                                val slot = addToSources(uri)
+                                if (slot != null) assignMultiPerson(pIdx, slot)
+                            },
+                            onPickGallery = {
+                                multiPickerPersonIndex = null
+                                pendingAssignToPerson = pIdx
+                                pickSource.launch("image/*")
+                            },
+                            onPickCloud = {
+                                multiPickerPersonIndex = null
+                                pendingAssignToPerson = pIdx
+                                cloudPickerFor = CloudPickTarget.SOURCE
+                            },
+                            onCaptureCamera = {
+                                multiPickerPersonIndex = null
+                                pendingAssignToPerson = pIdx
+                                capture(video = false, forSource = true)
+                            },
+                            onKeepOriginal = {
+                                multiPickerPersonIndex = null
+                                assignMultiPerson(pIdx, null)
+                            },
+                            onDismiss = { multiPickerPersonIndex = null },
+                        )
+                    }
+
+                    if (videoCropDialogOpen && targetFile != null && durationMs > 0) {
+                        VideoCropOnUploadDialog(
+                            videoName = targetName,
+                            durationMs = durationMs,
+                            inputFps = inputFps,
+                            initialStartMs = trimStartMs,
+                            initialEndMs = trimEndMs,
+                            previewFrame = videoCropPreviewFrame ?: originalFrame,
+                            onSeekPreview = { seekMs ->
+                                scrubJob?.cancel()
+                                scrubJob = lifecycleScope.launch {
+                                    delay(90)
+                                    val got = previews.frameAt(seekMs)
+                                    if (got != null) videoCropPreviewFrame = got
+                                }
+                            },
+                            onConfirmRange = { sMs, eMs ->
+                                videoCropDialogOpen = false
+                                onTrimChanged(sMs, eMs, TrimEdge.Start)
+                            },
+                            onDismiss = { videoCropDialogOpen = false },
                         )
                     }
 
@@ -2733,6 +2991,7 @@ class MainActivity : ComponentActivity() {
     private fun refreshModelsMissing() {
         if (opts.isOnnx) {
             modelsMissing = OnnxModelManager.missingLabels(this).isNotEmpty()
+            syncModelBarStatus()
             return
         }
         // ModelPaths, not a fourth copy of the same list, and NOT deviceUi.tier -- see the
@@ -3309,7 +3568,8 @@ class MainActivity : ComponentActivity() {
             return
         }
         if (!previewWarm && !force) { skipRefresh("cold and not forced"); return }
-        if (opts.swapsFace && sourceUri == null) { skipRefresh("no source"); return }
+        val hasAssignedMulti = swapAssignMode && swapPersonAssignments.values.any { it in sources.indices }
+        if (opts.swapsFace && sourceUri == null && !hasAssignedMulti) { skipRefresh("no source"); return }
         // An image target has no targetFile -- it is held as a bitmap. Testing the
         // video handle here meant an image never previewed at all.
         if (targetFile == null && targetImage == null) { skipRefresh("no target"); return }
@@ -3376,6 +3636,7 @@ class MainActivity : ComponentActivity() {
                         modelBarState = ModelLoadStatus.Loading
                     }
                     val softFrame = frame.asArgb8888() ?: frame
+                    val onnxAssignments = if (swapAssignMode) buildOnnxAssignments() else emptyList()
                     val res = withContext(Dispatchers.Default) {
                         OnnxSwapEngine.swapStill(
                             ctx = this@MainActivity,
@@ -3383,6 +3644,9 @@ class MainActivity : ComponentActivity() {
                             activeSourceIndex = swapSourceIndex,
                             targetBitmap = softFrame,
                             opts = opts,
+                            assignMode = swapAssignMode,
+                            assignments = onnxAssignments,
+                            unassignedKeepOriginal = opts.unassignedKeepOriginal,
                         )
                     }
                     if (OnnxModelManager.isPreloadedFor(this@MainActivity, opts.faceEnhance)) {
@@ -3675,6 +3939,8 @@ class MainActivity : ComponentActivity() {
                 // `preview` too, which this path used to leave set -- see clearPreviewFrames.
                 clearPreviewFrames()
                 originalFrame = previews.frameAt(0f)
+                videoCropPreviewFrame = originalFrame
+                videoCropDialogOpen = true
             }.onFailure {
                 status = getString(R.string.status_cannot_read_video, it.message ?: "")
             }
@@ -4852,12 +5118,8 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun runSwap() {
-        if (opts.isOnnx) {
-            status = "Uploaded .onnx models run on Photo Swap. Switch Swapper to 1a/1b/1c for Video Swap."
-            toast(status)
-            return
-        }
-        if (opts.swapsFace && sourceUri == null) return
+        val hasAssignedMulti = swapAssignMode && swapPersonAssignments.values.any { it in sources.indices }
+        if (opts.swapsFace && sourceUri == null && !hasAssignedMulti) return
         val tgt = targetFile ?: return
         // Defence in depth: the Swap button in SwapScreen is already disabled without one
         // when Lip Sync is on, but this is the actual place a no-op run would happen, so it
@@ -4883,6 +5145,43 @@ class MainActivity : ComponentActivity() {
             var pipeHealthy = reusePipeline
             val result = withContext(Dispatchers.Default) {
                 runCatching {
+                    var onnxPrep: OnnxPreparedContext? = null
+                    var onnxAssignList: List<OnnxAssignSpec> = emptyList()
+                    var prepared: PreparedSources? = null
+
+                    if (opts.isOnnx) {
+                        val missingOnnx = OnnxModelManager.missingLabels(this@MainActivity)
+                        if (missingOnnx.isNotEmpty()) {
+                            error("Upload ONNX models in Settings -> Models: ${missingOnnx.joinToString()}")
+                        }
+                        status = getString(R.string.status_loading_models)
+                        modelLoadStartedMs = System.currentTimeMillis()
+                        modelBarError = null
+                        modelBarState = ModelLoadStatus.Loading
+                        status = getString(R.string.status_reading_source)
+                        val pSrc = prepareSources() ?: error("cannot decode source image")
+                        prepared = pSrc
+                        status = getString(R.string.status_content_check)
+                        screenSourceList(pSrc.bitmaps, "run")?.let { throw ContentGate.Refused(it) }
+                        ContentGate.inspectClip(tgt).let {
+                            appendLog("target content: %s, worst %+.3f".format(it.detail, it.score))
+                            if (!it.permitted)
+                                throw ContentGate.Refused(
+                                    ContentGate.message(this@MainActivity,
+                                                        R.string.gate_subject_target_video, it))
+                        }
+                        val (prepCtx, prepErr) = OnnxSwapEngine.prepareContext(this@MainActivity, pSrc.bitmaps, opts)
+                        if (prepCtx == null) {
+                            modelBarError = prepErr
+                            modelBarState = ModelLoadStatus.Error
+                            error(prepErr ?: "ONNX init failed")
+                        }
+                        onnxPrep = prepCtx
+                        onnxAssignList = if (swapAssignMode) buildOnnxAssignments() else emptyList()
+                        modelBarElapsedSec = (System.currentTimeMillis() - modelLoadStartedMs) / 1000f
+                        modelBarState = ModelLoadStatus.Loaded
+                        appendLog("ONNX video (${prepCtx.modelLabel}): ${pSrc.bitmaps.size} source(s), ${onnxAssignList.count { it.sourceIndex >= 0 }} assigned")
+                    } else {
                     val models = modelDir()
                     val missing = listOf("yoloface", "fan2d", "arcface", opts.swapper)
                         .filterNot { ModelPaths.present(models, tier, it) }
@@ -4936,7 +5235,8 @@ class MainActivity : ComponentActivity() {
                                 if (opts.largestOnly) "  largest face only" else ""))
 
                     status = getString(R.string.status_reading_source)
-                    val prepared = prepareSources() ?: error("cannot decode source image")
+                    val nativePrepared = prepareSources() ?: error("cannot decode source image")
+                    prepared = nativePrepared
 
                     // The content gate, BEFORE anything is processed or previewed. It
                     // blocks, as upstream does, so a refusal ends the run here -- there is
@@ -4945,13 +5245,9 @@ class MainActivity : ComponentActivity() {
                     if (NativePipe.contentGateIsQuantised())
                         appendLog("content gate: W8A16 build, biased " +
                                   "+${ContentGate.QUANTISED_BIAS} toward refusing")
-                    screenSourceList(prepared.bitmaps, "run")?.let { throw ContentGate.Refused(it) }
-                    // The target, sampled across the clip.
+                    val nPrep = prepared!!
+                    screenSourceList(nPrep.bitmaps, "run")?.let { throw ContentGate.Refused(it) }
                     ContentGate.inspectClip(tgt).let {
-                        // `detail` is an ARGUMENT, never interpolated into the format
-                        // string: it reads "0/11 flagged (0.0%)", and that trailing `%)`
-                        // is parsed as a conversion -- UnknownFormatConversionException,
-                        // which killed the whole swap after the gate had already passed.
                         appendLog("target content: %s, worst %+.3f".format(it.detail, it.score))
                         if (!it.permitted)
                             throw ContentGate.Refused(
@@ -4959,22 +5255,18 @@ class MainActivity : ComponentActivity() {
                                                     R.string.gate_subject_target_video, it))
                     }
 
-                    registerSources(prepared)?.let { error(it) }
-                    // ⚠ This init built a fresh pipeline, so every per-person choice the
-                    // user made against the PREVIEW is gone from it. Without this the mode
-                    // would work perfectly on screen and do nothing in the file.
+                    registerSources(nPrep)?.let { error(it) }
                     val restored = restoreSwapAssignments()
-                    // Same for the lips targets: N faces when set, all faces when not.
-                    // Logged so a run that syncs everyone says whether it had a choice.
                     val lipsN = pushLipSelection()
                     if (opts.lipSync)
                         appendLog("lips target: " +
                             (if (lipsN > 0) "$lipsN face" + (if (lipsN > 1) "s" else "")
                              else "all faces"))
-                    if (prepared.slots.isNotEmpty()) appendLog("source ready (${prepared.slots[0].width}x" +
-                              "${prepared.slots[0].height}, ${prepared.slots.size} source" +
-                              (if (prepared.slots.size == 1) "" else "s") +
+                    if (nPrep.slots.isNotEmpty()) appendLog("source ready (${nPrep.slots[0].width}x" +
+                              "${nPrep.slots[0].height}, ${nPrep.slots.size} source" +
+                              (if (nPrep.slots.size == 1) "" else "s") +
                               (if (restored > 0) ", $restored assigned" else "") + ")")
+                    }
 
                     val t0 = System.currentTimeMillis()
 
@@ -5027,13 +5319,28 @@ class MainActivity : ComponentActivity() {
                         },
                         onLog = { appendLog(it) },
                         isCancelled = { cancelRequested },
+                        frameProcessor = onnxPrep?.let { prepCtx ->
+                            { bgr, w, h ->
+                                OnnxSwapEngine.swapBgrFrame(
+                                    prep = prepCtx,
+                                    bgr = bgr,
+                                    w = w,
+                                    h = h,
+                                    activeSourceIndex = swapSourceIndex,
+                                    assignMode = swapAssignMode,
+                                    assignments = onnxAssignList,
+                                    unassignedKeepOriginal = opts.unassignedKeepOriginal,
+                                    opts = opts,
+                                )
+                            }
+                        },
                     ).swap(tgt!!.absolutePath, out.absolutePath).getOrThrow()
 
                     appendLog("total %.1f s".format((System.currentTimeMillis() - t0) / 1000.0))
                     out
                 }
             }
-            if (pipeHealthy) {
+            if (pipeHealthy && !opts.isOnnx) {
                 previews.adoptExternalInit(opts)
                 previewWarm = true
                 modelBarState = ModelLoadStatus.Loaded
