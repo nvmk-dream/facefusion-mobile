@@ -239,6 +239,7 @@ fun VidmageMultiFaceSection(
     onOptsChange: (SwapOptions) -> Unit,
     onDownload: () -> Unit,
     onUploadOnnx: () -> Unit,
+    onAutoDownloadOnnx: (() -> Unit)? = null,
     onPickTarget: () -> Unit,
     onPickTargetCloud: () -> Unit,
     onCapturePhoto: () -> Unit,
@@ -350,6 +351,7 @@ fun VidmageMultiFaceSection(
                                         note = modelsMissingNote,
                                         isOnnxMode = opts.isOnnx,
                                         onUploadOnnx = onUploadOnnx,
+                                        onAutoDownloadOnnx = onAutoDownloadOnnx,
                                         onUseAutoDownload = if (opts.isOnnx) {
                                             { onOptsChange(opts.copy(swapper = "hyperswap")) }
                                         } else null,
@@ -398,6 +400,7 @@ fun VidmageMultiFaceSection(
                                     note = modelsMissingNote,
                                     isOnnxMode = opts.isOnnx,
                                     onUploadOnnx = onUploadOnnx,
+                                    onAutoDownloadOnnx = onAutoDownloadOnnx,
                                     onUseAutoDownload = if (opts.isOnnx) {
                                         { onOptsChange(opts.copy(swapper = "hyperswap")) }
                                     } else null,

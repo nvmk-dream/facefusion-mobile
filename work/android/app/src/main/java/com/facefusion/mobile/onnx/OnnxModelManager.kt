@@ -22,6 +22,7 @@ enum class OnnxSlot(
     val label: String,
     val hint: String,
     val requiredForSwap: Boolean,
+    val uiRequiredColor: Boolean = requiredForSwap,
 ) {
     DETECTOR(
         id = "detector",
@@ -50,6 +51,7 @@ enum class OnnxSlot(
         label = "HyperSwap 256 (.onnx)",
         hint = "hyperswap_1a_256.onnx / hyperswap_1b_256.onnx / hyperswap_1c_256.onnx",
         requiredForSwap = false,
+        uiRequiredColor = true,
     ),
     ENHANCER(
         id = "enhancer",
@@ -109,7 +111,7 @@ object OnnxModelManager {
 
     fun onnxDir(ctx: Context): File = File(ModelPaths.dir(ctx), ONNX_DIR_NAME).apply { mkdirs() }
 
-    private fun slotDir(ctx: Context, slot: OnnxSlot): File =
+    fun slotDir(ctx: Context, slot: OnnxSlot): File =
         File(onnxDir(ctx), slot.id).apply { mkdirs() }
 
     fun fileFor(ctx: Context, slot: OnnxSlot): File? {
@@ -222,6 +224,36 @@ object OnnxModelManager {
         )
     }
 
+    fun commitDownloadedFile(ctx: Context, slot: OnnxSlot, partFile: File, destName: String): File? {
+        preloadedSignature = null
+        val destDir = slotDir(ctx, slot)
+        destDir.listFiles()?.forEach { old ->
+            if (!old.name.endsWith(".part")) {
+                closeCachedSession(old)
+                metaCache.remove(old.absolutePath)
+                old.delete()
+            }
+        }
+        val dest = File(destDir, destName)
+        if (!partFile.renameTo(dest)) {
+            partFile.copyTo(dest, overwrite = true)
+            partFile.delete()
+        }
+        val session = getOrCreateSession(dest)
+        if (session == null) {
+            closeCachedSession(dest)
+            dest.delete()
+            return null
+        }
+        closeCachedSession(dest)
+        if (slot == OnnxSlot.INSWAPPER) {
+            File(onnxDir(ctx), EMAP_CACHE_NAME).delete()
+            extractEmap512(ctx, dest)
+        }
+        inspectFileMeta(dest)
+        return dest
+    }
+
     fun deleteSlot(ctx: Context, slot: OnnxSlot) {
         preloadedSignature = null
         val sd = slotDir(ctx, slot)
@@ -265,7 +297,7 @@ object OnnxModelManager {
         sessions.clear()
     }
 
-    private fun inspectFileMeta(file: File): Pair<String, String> {
+    fun inspectFileMeta(file: File): Pair<String, String> {
         val key = "${file.absolutePath}:${file.length()}:${file.lastModified()}"
         metaCache[key]?.let { return it }
         val res = runCatching {
@@ -288,7 +320,7 @@ object OnnxModelManager {
         val n = fileName.lowercase()
         if (!n.endsWith(".onnx")) return null
         return when {
-            n.contains("det_10g") || n.contains("det_500m") || n.contains("scrfd") || n.contains("yoloface") ->
+            n.contains("det_10g") || n.contains("det_500m") || n.contains("retinaface") || n.contains("scrfd") || n.contains("yoloface") ->
                 OnnxSlot.DETECTOR
             n.contains("w600k") || n.contains("arcface") || n.contains("glintr") ->
                 OnnxSlot.RECOGNIZER

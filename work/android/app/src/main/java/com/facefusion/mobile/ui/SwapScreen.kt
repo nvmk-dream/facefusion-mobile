@@ -57,6 +57,7 @@ import com.facefusion.mobile.FaceSwapperCard
 import com.facefusion.mobile.BatchItem
 import com.facefusion.mobile.BatchState
 import com.facefusion.mobile.ModelDownload
+import com.facefusion.mobile.onnx.OnnxModelDownloader
 import com.facefusion.mobile.OptionSegments
 import com.facefusion.mobile.OptionSlider
 import com.facefusion.mobile.OptionSteps
@@ -351,6 +352,7 @@ fun SwapScreen(
     onDownload: () -> Unit,
     onnxAvailable: Boolean = false,
     onUploadOnnx: () -> Unit = {},
+    onAutoDownloadOnnx: () -> Unit = {},
     onShareLog: () -> Unit,
     onSave: () -> Unit,
     onShare: () -> Unit,
@@ -416,7 +418,7 @@ fun SwapScreen(
             isOnnxMode = opts.isOnnx,
             onLoad = onLoadModels,
             onUnload = onUnloadModels,
-            onGet = { if (opts.isOnnx) onUploadOnnx() else onDownload() },
+            onGet = { if (opts.isOnnx) onAutoDownloadOnnx() else onDownload() },
         )
 
         // ---------------------------------------------------------------- processors
@@ -838,6 +840,7 @@ fun SwapScreen(
                 onOptsChange = onOptsChange,
                 onDownload = onDownload,
                 onUploadOnnx = onUploadOnnx,
+                onAutoDownloadOnnx = onAutoDownloadOnnx,
                 onPickTarget = onPickMultiTarget,
                 onPickTargetCloud = onPickTargetCloud,
                 onCapturePhoto = onCapturePhoto,
@@ -1241,6 +1244,7 @@ fun SwapScreen(
                             note = modelsMissingNote,
                             isOnnxMode = opts.isOnnx,
                             onUploadOnnx = onUploadOnnx,
+                            onAutoDownloadOnnx = onAutoDownloadOnnx,
                             onUseAutoDownload = if (opts.isOnnx) {
                                 { onOptsChange(opts.copy(swapper = "hyperswap")) }
                             } else null,
@@ -2063,6 +2067,7 @@ fun DownloadOverlay(
     isOnnxMode: Boolean = false,
     onUploadOnnx: (() -> Unit)? = null,
     onUseAutoDownload: (() -> Unit)? = null,
+    onAutoDownloadOnnx: (() -> Unit)? = null,
 ) {
     Surface(color = MaterialTheme.colorScheme.surface.copy(alpha = 0.92f)) {
         Column(
@@ -2071,6 +2076,35 @@ fun DownloadOverlay(
             verticalArrangement = Arrangement.Center,
         ) {
             when {
+                OnnxModelDownloader.running -> {
+                    Text(
+                        OnnxModelDownloader.currentLabel,
+                        style = MaterialTheme.typography.bodyMedium,
+                        fontFamily = FontFamily.Monospace,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    LinearProgressIndicator(
+                        progress = { OnnxModelDownloader.progress },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        stringResource(
+                            R.string.dl_progress,
+                            OnnxModelDownloader.doneBytes / 1048576,
+                            OnnxModelDownloader.totalBytes / 1048576,
+                            OnnxModelDownloader.fileIndex,
+                            OnnxModelDownloader.fileCount,
+                        ),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(6.dp))
+                    TextButton(onClick = { OnnxModelDownloader.cancel() }) {
+                        Text("Cancel", color = MaterialTheme.colorScheme.error)
+                    }
+                }
                 ModelDownload.running -> {
                     Text(ModelDownload.currentName,
                          style = MaterialTheme.typography.bodyMedium,
@@ -2092,29 +2126,39 @@ fun DownloadOverlay(
                     )
                 }
                 else -> {
+                    val activeErr = if (isOnnxMode) OnnxModelDownloader.error else ModelDownload.error
                     Text(
-                        if (isOnnxMode) "Upload .onnx Models"
+                        if (isOnnxMode) "ONNX Models Required"
                         else stringResource(R.string.dl_models_required),
                         style = MaterialTheme.typography.titleSmall,
                     )
                     Spacer(Modifier.height(4.dp))
                     Text(
-                        ModelDownload.error ?: note ?: stringResource(R.string.dl_not_on_device),
+                        activeErr ?: note ?: stringResource(R.string.dl_not_on_device),
                         style = MaterialTheme.typography.bodySmall,
                         textAlign = TextAlign.Center,
-                        color = if (ModelDownload.error != null)
+                        color = if (activeErr != null)
                             MaterialTheme.colorScheme.error
                         else MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     Spacer(Modifier.height(12.dp))
-                    if (isOnnxMode && onUploadOnnx != null) {
-                        Button(onUploadOnnx, shape = RoundedCornerShape(14.dp)) {
-                            Text("Upload .onnx")
+                    if (isOnnxMode) {
+                        Button(
+                            onClick = { (onAutoDownloadOnnx ?: onUploadOnnx)?.invoke() },
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Text("Auto Download ONNX")
+                        }
+                        if (onUploadOnnx != null) {
+                            Spacer(Modifier.height(6.dp))
+                            OutlinedButton(onUploadOnnx, shape = RoundedCornerShape(14.dp)) {
+                                Text("Upload / Manage (.onnx)")
+                            }
                         }
                         if (onUseAutoDownload != null) {
-                            Spacer(Modifier.height(6.dp))
+                            Spacer(Modifier.height(4.dp))
                             TextButton(onUseAutoDownload) {
-                                Text("Use Auto Download (NPU/GPU)")
+                                Text("Use Built-in Engine (1a/1b/1c)")
                             }
                         }
                     } else {

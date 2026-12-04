@@ -1299,6 +1299,52 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun startOnnxDownload(slots: List<OnnxSlot>? = null) {
+        if (OnnxModelDownloader.running) {
+            toast("ONNX download already in progress")
+            return
+        }
+        val specs = if (slots == null) {
+            OnnxModelDownloader.missingRecommendedSpecs(this)
+        } else {
+            slots.map { OnnxModelDownloader.specFor(it) }
+        }
+        if (specs.isEmpty()) {
+            onnxStatusMessage = "Core ONNX models are already installed!"
+            refreshModelsMissing()
+            toast("Core ONNX models already ready")
+            return
+        }
+        onnxStatusMessage = "Downloading ${specs.size} ONNX model(s)..."
+        lifecycleScope.launch {
+            val err = withContext(Dispatchers.IO) {
+                OnnxModelDownloader.download(
+                    ctx = this@MainActivity,
+                    specs = specs,
+                    source = downloadSource,
+                ) { _ ->
+                    runOnUiThread {
+                        modelsVersion++
+                        refreshModelsMissing()
+                    }
+                }
+            }
+            modelsVersion++
+            refreshModelsMissing()
+            if (err == null) {
+                onnxStatusMessage = "Downloaded: ${specs.joinToString(", ") { it.fileName }}"
+                if (!opts.isOnnx && OnnxModelManager.hasSwapPipeline(this@MainActivity)) {
+                    applyOpts(opts.copy(swapper = SwapOptions.SWAPPER_ONNX))
+                }
+                previewOptionsChanged(hard = true)
+                toast("ONNX download complete!")
+            } else {
+                onnxStatusMessage = err
+                toast(err)
+            }
+        }
+    }
+
     private fun maybeAutoSelectOnnx(res: MobileImportResult) {
         if (res.importedOnnx.isNotEmpty() &&
             OnnxModelManager.hasSwapPipeline(this) &&
@@ -2313,6 +2359,7 @@ class MainActivity : ComponentActivity() {
                                 onDownload = { onDownloadTapped() },
                                 onnxAvailable = modelsVersion >= 0 && OnnxModelManager.hasSwapPipeline(this@MainActivity),
                                 onUploadOnnx = { screen = Screen.Settings },
+                                onAutoDownloadOnnx = { startOnnxDownload(null) },
                                 onShareLog = { shareBugReport() },
                                 // A still saves the pane; a video saves its file.
                                 onSave = {
@@ -2471,12 +2518,12 @@ class MainActivity : ComponentActivity() {
                                     OnnxModelManager.deleteSlot(this@MainActivity, slot)
                                     onnxStatusMessage = "Deleted ${slot.label}"
                                     modelsVersion++
-                                    if (opts.isOnnx && !OnnxModelManager.hasSwapPipeline(this@MainActivity)) {
-                                        applyOpts(opts.copy(swapper = "hyperswap"))
-                                    }
                                     refreshModelsMissing()
                                     previewOptionsChanged(hard = true)
                                 },
+                                onDownloadOnnxAll = { startOnnxDownload(null) },
+                                onDownloadOnnxSlot = { slot -> startOnnxDownload(listOf(slot)) },
+                                onCancelOnnxDownload = { OnnxModelDownloader.cancel() },
                                 lowMemoryActive = ModelPaths.lowMemoryOn(this@MainActivity),
                                 onLowMemory =
                                     if (NativePipe.hasNcnnBackend()) ::onLowMemory
