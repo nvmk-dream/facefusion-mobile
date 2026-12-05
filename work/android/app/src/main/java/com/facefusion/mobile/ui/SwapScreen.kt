@@ -18,6 +18,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.PlayArrow
@@ -357,6 +358,7 @@ fun SwapScreen(
     onSave: () -> Unit,
     onShare: () -> Unit,
     onPickSourceCloud: () -> Unit = {},
+    onPickSourceCharacter: () -> Unit = {},
     onPickTargetCloud: () -> Unit = {},
     onOpenDownloadPopup: () -> Unit = {},
     onOpenOutputFullscreen: () -> Unit = {},
@@ -879,29 +881,40 @@ fun SwapScreen(
                 footer = {
                     Row(
                         Modifier.fillMaxWidth().padding(top = 6.dp, start = 2.dp, end = 2.dp, bottom = 2.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
                         OutlinedButton(
                             onClick = onPickSource,
                             enabled = idle,
                             modifier = Modifier.weight(1f).height(36.dp),
                             shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                         ) {
-                            Icon(Icons.Default.Add, null, Modifier.size(15.dp))
-                            Spacer(Modifier.width(4.dp))
-                            Text("Mobile Gallery", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                            Icon(Icons.Default.Add, null, Modifier.size(14.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("Gallery", fontSize = 11.sp, fontWeight = FontWeight.Bold, maxLines = 1)
                         }
                         Button(
                             onClick = onPickSourceCloud,
                             enabled = idle,
                             modifier = Modifier.weight(1f).height(36.dp),
                             shape = RoundedCornerShape(12.dp),
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
                         ) {
-                            Icon(painterResource(R.drawable.ic_cloud), null, Modifier.size(15.dp))
-                            Spacer(Modifier.width(4.dp))
+                            Icon(painterResource(R.drawable.ic_cloud), null, Modifier.size(14.dp))
+                            Spacer(Modifier.width(3.dp))
                             Text("Cloud", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
+                        }
+                        FilledTonalButton(
+                            onClick = onPickSourceCharacter,
+                            enabled = idle,
+                            modifier = Modifier.weight(1.1f).height(36.dp).testTag("pick_source_character"),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        ) {
+                            Icon(Icons.Default.Person, null, Modifier.size(14.dp))
+                            Spacer(Modifier.width(3.dp))
+                            Text("Character", fontSize = 11.sp, fontWeight = FontWeight.ExtraBold, maxLines = 1)
                         }
                     }
                 },

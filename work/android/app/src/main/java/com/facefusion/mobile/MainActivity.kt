@@ -545,6 +545,7 @@ class MainActivity : ComponentActivity() {
      */
     private var targetImage by mutableStateOf<Bitmap?>(null)
     private var cloudPickerFor by mutableStateOf<CloudPickTarget?>(null)
+    private var showCharacterPicker by mutableStateOf(false)
     private var savePopupOpen by mutableStateOf(false)
     private var outputFullscreenOpen by mutableStateOf(false)
     private var customSaveTreeUri by mutableStateOf<Uri?>(null)
@@ -1963,6 +1964,7 @@ class MainActivity : ComponentActivity() {
         }
         if (intent?.getStringExtra("download") != null) onDownloadTapped()
 
+        handleBridgeSourceIntent(intent)
         setContent {
             FaceFusionTheme(darkTheme) {
                 // The download runs in a service, on its own thread. Rather than trust a
@@ -2368,6 +2370,7 @@ class MainActivity : ComponentActivity() {
                                 },
                                 onShare = { shareResult() },
                                 onPickSourceCloud = { cloudPickerFor = CloudPickTarget.SOURCE },
+                                onPickSourceCharacter = { showCharacterPicker = true },
                                 onPickTargetCloud = { cloudPickerFor = CloudPickTarget.TARGET },
                                 onOpenDownloadPopup = { savePopupOpen = true },
                                 onOpenOutputFullscreen = { if (swappedFrame != null) outputFullscreenOpen = true },
@@ -2612,6 +2615,15 @@ class MainActivity : ComponentActivity() {
                             onDismiss = { cloudPickerFor = null },
                         )
                     }
+                    if (showCharacterPicker) {
+                        CharacterAvatarPickerDialog(
+                            onPickedUri = { uri ->
+                                showCharacterPicker = false
+                                setSourceFrom(uri)
+                            },
+                            onDismiss = { showCharacterPicker = false },
+                        )
+                    }
 
                     multiPickerPersonIndex?.let { pIdx ->
                         MultiFaceSourcePickerDialog(
@@ -2802,6 +2814,37 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private fun handleBridgeSourceIntent(intent: Intent?) {
+        if (intent == null) return
+        val sourceUrl = intent.getStringExtra("ff_source_url")?.trim()
+        val targetUrl = intent.getStringExtra("ff_target_url")?.trim()
+        if (!sourceUrl.isNullOrEmpty()) {
+            intent.removeExtra("ff_source_url")
+            lifecycleScope.launch {
+                val res = com.facefusion.mobile.cloud.AiGirlsCloudRepository.downloadUrlToCache(
+                    this@MainActivity, sourceUrl, "ff_bridge_src"
+                )
+                res.onSuccess { uri ->
+                    setSourceFrom(uri)
+                    toast("Character avatar loaded as Source Face ✨")
+                }.onFailure {
+                    toast("Source avatar load failed")
+                }
+            }
+        }
+        if (!targetUrl.isNullOrEmpty()) {
+            intent.removeExtra("ff_target_url")
+            lifecycleScope.launch {
+                val res = com.facefusion.mobile.cloud.AiGirlsCloudRepository.downloadUrlToCache(
+                    this@MainActivity, targetUrl, "ff_bridge_tgt"
+                )
+                res.onSuccess { uri ->
+                    loadTargetImage(uri)
+                }
+            }
+        }
+    }
+
     override fun onResume() {
         super.onResume()
         refreshModelsMissing()
@@ -2840,6 +2883,7 @@ class MainActivity : ComponentActivity() {
             intent.removeExtra("api")
             toggleApi(on = true, lan = false, remember = false)
         }
+        handleBridgeSourceIntent(intent)
         setIntent(intent)
     }
 
