@@ -27,6 +27,7 @@ import com.facefusion.mobile.cloud.CloudUploadResult
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -2818,29 +2819,55 @@ class MainActivity : ComponentActivity() {
         if (intent == null) return
         val sourceUrl = intent.getStringExtra("ff_source_url")?.trim()
         val targetUrl = intent.getStringExtra("ff_target_url")?.trim()
-        if (!sourceUrl.isNullOrEmpty()) {
-            intent.removeExtra("ff_source_url")
-            lifecycleScope.launch {
-                val res = com.facefusion.mobile.cloud.AiGirlsCloudRepository.downloadUrlToCache(
-                    this@MainActivity, sourceUrl, "ff_bridge_src"
-                )
-                res.onSuccess { uri ->
-                    setSourceFrom(uri)
-                    toast("Character avatar loaded as Source Face ✨")
-                }.onFailure {
-                    toast("Source avatar load failed")
-                }
-            }
+        val charName = intent.getStringExtra("ff_character_name")?.trim().orEmpty()
+        if (sourceUrl.isNullOrEmpty() && targetUrl.isNullOrEmpty()) return
+
+        intent.removeExtra("ff_source_url")
+        intent.removeExtra("ff_target_url")
+        intent.removeExtra("ff_character_name")
+
+        if (screen == Screen.Live) stopLive()
+        screen = Screen.Swap
+        syncModelBarStatus()
+        if (!opts.swapEnabled) {
+            applyOpts(opts.copy(swapEnabled = true))
         }
         if (!targetUrl.isNullOrEmpty()) {
-            intent.removeExtra("ff_target_url")
-            lifecycleScope.launch {
-                val res = com.facefusion.mobile.cloud.AiGirlsCloudRepository.downloadUrlToCache(
-                    this@MainActivity, targetUrl, "ff_bridge_tgt"
-                )
-                res.onSuccess { uri ->
-                    loadTargetImage(uri)
+            batchQueue = emptyList()
+        }
+
+        lifecycleScope.launch {
+            val srcDeferred = if (!sourceUrl.isNullOrEmpty()) {
+                async(Dispatchers.IO) {
+                    com.facefusion.mobile.cloud.AiGirlsCloudRepository.downloadUrlToCache(
+                        this@MainActivity, sourceUrl, "ff_bridge_src"
+                    )
                 }
+            } else null
+            val tgtDeferred = if (!targetUrl.isNullOrEmpty()) {
+                async(Dispatchers.IO) {
+                    com.facefusion.mobile.cloud.AiGirlsCloudRepository.downloadUrlToCache(
+                        this@MainActivity, targetUrl, "ff_bridge_tgt"
+                    )
+                }
+            } else null
+
+            val srcRes = srcDeferred?.await()
+            val tgtRes = tgtDeferred?.await()
+
+            srcRes?.onSuccess { uri ->
+                setSourceFrom(uri)
+                val msg = if (charName.isNotEmpty()) "$charName Face Swap ready ✨"
+                          else "Character avatar loaded as Source Face ✨"
+                toast(msg)
+            }?.onFailure {
+                toast("Source avatar load failed")
+            }
+
+            tgtRes?.onSuccess { uri ->
+                loadTargetImage(uri)
+            }?.onFailure {
+                toast("Target image load failed")
             }
         }
     }
